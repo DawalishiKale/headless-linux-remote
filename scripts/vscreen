@@ -1,6 +1,9 @@
 #!/usr/bin/python3
 """
-vscreen - Manage X11 display presets, software virtual display, and window migration on GNOME/Mutter.
+vscreen - Manage X11 display presets, software virtual display, and window migration on GNOME/KDE/X11.
+
+Automatically uses GNOME Mutter D-Bus when running under GNOME, and XRandR
+when running under KDE Plasma (X11) or any other X11 window manager.
 
 Common commands:
   - `vscreen 1` / `2` / `3` / `4` (or `WxH`):
@@ -24,7 +27,16 @@ import time
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
-from gi.repository import Gio, GLib
+try:
+    from gi.repository import Gio, GLib
+    HAS_GI = True
+except ImportError:
+    Gio = None  # type: ignore[assignment]
+    GLib = None  # type: ignore[assignment]
+    HAS_GI = False
+
+_BACKEND_OVERRIDE: Optional[str] = None
+_MUTTER_AVAILABLE: Optional[bool] = None
 
 
 VIRTUAL_DRM_DEFAULT = "card1-HDMI-A-1"
@@ -90,7 +102,9 @@ def run_cmd(cmd: List[str], env: dict, check: bool = True, capture: bool = True)
     )
 
 
-def _mutter_proxy(env: dict) -> Gio.DBusProxy:
+def _mutter_proxy(env: dict):
+    if not HAS_GI:
+        raise RuntimeError("python3-gi is not installed")
     if env.get("DBUS_SESSION_BUS_ADDRESS"):
         os.environ["DBUS_SESSION_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -105,7 +119,127 @@ def _mutter_proxy(env: dict) -> Gio.DBusProxy:
     )
 
 
+def use_mutter_backend(env: dict) -> bool:
+    global _MUTTER_AVAILABLE
+    if _BACKEND_OVERRIDE == "xrandr":
+        return False
+    if _BACKEND_OVERRIDE == "mutter":
+        return True
+    if _MUTTER_AVAILABLE is not None:
+        return _MUTTER_AVAILABLE
+    if not HAS_GI:
+        _MUTTER_AVAILABLE = False
+        return False
+    try:
+        if env.get("DBUS_SESSION_BUS_ADDRESS"):
+            os.environ["DBUS_SESSION_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        res = bus.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            GLib.Variant("(s)", ("org.gnome.Mutter.DisplayConfig",)),
+            GLib.VariantType("(b)"),
+            Gio.DBusCallFlags.NONE,
+            1000,
+            None,
+        )
+        _MUTTER_AVAILABLE = bool(res.unpack()[0])
+    except Exception:
+        _MUTTER_AVAILABLE = False
+    return _MUTTER_AVAILABLE
+
+
+def _detect_x11_scale(env: dict) -> float:
+    res = run_cmd(["xrdb", "-query"], env, check=False)
+    if res.returncode == 0:
+        m = re.search(r"^Xft\.dpi:\s*([0-9.]+)", res.stdout, re.MULTILINE)
+        if m:
+            dpi = float(m.group(1))
+            if dpi > 0:
+                return round(dpi / 96.0, 2)
+    return 1.0
+
+
+def get_xrandr_state(env: dict) -> Tuple[int, List[MonitorInfo]]:
+    out = run_cmd(["xrandr", "--current"], env).stdout
+    scale = _detect_x11_scale(env)
+    monitors: List[MonitorInfo] = []
+    cur_mon: Optional[MonitorInfo] = None
+
+    for line in out.splitlines():
+        m_conn = re.match(r"^(\S+)\s+(connected|disconnected)\b(.*)$", line)
+        if m_conn:
+            conn, state, rest = m_conn.group(1), m_conn.group(2), m_conn.group(3)
+            if state == "connected":
+                mon = MonitorInfo(connector=conn, vendor="", product="", modes=[])
+                mon.primary = " primary " in f" {rest} "
+                m_geom = re.search(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", rest)
+                if m_geom:
+                    mon.active = True
+                    mon.x = int(m_geom.group(3))
+                    mon.y = int(m_geom.group(4))
+                    mon.scale = scale
+                monitors.append(mon)
+                cur_mon = mon
+            else:
+                cur_mon = None
+            continue
+
+        if cur_mon is not None and line.startswith("   "):
+            parts = line.strip().split()
+            if len(parts) < 2:
+                continue
+            mode_name = parts[0]
+            m_wh = re.match(r"^(\d+)x(\d+)", mode_name)
+            if not m_wh:
+                continue
+            mw, mh = int(m_wh.group(1)), int(m_wh.group(2))
+            chosen_rate = 60.0
+            is_cur = False
+            is_pref = False
+            first_rate: Optional[float] = None
+            for tok in parts[1:]:
+                m_r = re.match(r"^(\d+(?:\.\d+)?)([*+]*)$", tok)
+                if not m_r:
+                    continue
+                r_val = float(m_r.group(1))
+                flags = m_r.group(2)
+                if first_rate is None:
+                    first_rate = r_val
+                if "*" in flags:
+                    is_cur = True
+                    chosen_rate = r_val
+                if "+" in flags:
+                    is_pref = True
+                    if not is_cur:
+                        chosen_rate = r_val
+            if not is_cur and not is_pref and first_rate is not None:
+                chosen_rate = first_rate
+            cur_mon.modes.append((mode_name, mw, mh, chosen_rate, is_cur, is_pref))
+
+    return 0, monitors
+
+
+def apply_xrandr_config(env: dict, entries: List[Tuple[int, int, float, bool, str, str]]) -> None:
+    """entries: list of (x, y, scale, primary, connector, mode_id)"""
+    _, current = get_xrandr_state(env)
+    keep = {conn for _, _, _, _, conn, _ in entries}
+    cmd = ["xrandr"]
+    for mon in current:
+        if mon.connector not in keep:
+            cmd.extend(["--output", mon.connector, "--off"])
+    for x, y, _scale, primary, conn, mode_id in entries:
+        cmd.extend(["--output", conn, "--mode", mode_id, "--pos", f"{int(x)}x{int(y)}"])
+        if primary:
+            cmd.append("--primary")
+    run_cmd(cmd, env)
+
+
 def get_mutter_state(env: dict) -> Tuple[int, List[MonitorInfo]]:
+    if not use_mutter_backend(env):
+        return get_xrandr_state(env)
     proxy = _mutter_proxy(env)
     serial, raw_monitors, raw_logical, _props = proxy.call_sync(
         "GetCurrentState", None, Gio.DBusCallFlags.NONE, -1, None
@@ -136,6 +270,9 @@ def get_mutter_state(env: dict) -> Tuple[int, List[MonitorInfo]]:
 
 def apply_mutter_config(env: dict, serial: int, entries: List[Tuple[int, int, float, bool, str, str]]) -> None:
     """entries: list of (x, y, scale, primary, connector, mode_id)"""
+    if not use_mutter_backend(env):
+        apply_xrandr_config(env, entries)
+        return
     proxy = _mutter_proxy(env)
     logical_list = [
         (int(x), int(y), float(scale), 0, bool(primary), [(conn, mode_id, {})])
@@ -675,7 +812,7 @@ def cmd_toggle(env: dict, args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="vscreen",
-        description="Switch GNOME X11 display presets or toggle a software virtual display with window migration.",
+        description="Switch GNOME/KDE X11 display presets or toggle a software virtual display with window migration.",
     )
     parser.add_argument(
         "action",
@@ -687,6 +824,7 @@ def main() -> None:
         default=None,
         help="Optional resolution override for 'on' (e.g. 2560x1600 or 1920x990)",
     )
+    parser.add_argument("--backend", choices=["auto", "mutter", "xrandr"], default="auto", help="Display backend (default: auto; Mutter on GNOME, XRandR on KDE/X11)")
     parser.add_argument("--connector", default=VIRTUAL_DRM_DEFAULT, help=f"DRM sysfs connector (default: {VIRTUAL_DRM_DEFAULT})")
     parser.add_argument("--output", default=None, help="Virtual output name (auto-detects DP-0 or HDMI-1)")
     parser.add_argument("--primary", action="store_true", help="On 'on', make virtual screen primary and migrate all windows to it")
@@ -696,6 +834,8 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="Preview actions without changing displays or windows")
 
     args = parser.parse_args()
+    global _BACKEND_OVERRIDE
+    _BACKEND_OVERRIDE = None if args.backend == "auto" else args.backend
     env = detect_env()
 
     if args.action == "status":
