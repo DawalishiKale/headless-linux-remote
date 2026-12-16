@@ -121,7 +121,7 @@ EOF
 done
 ```
 
-验证 `vscreen` 在 KDE X11 下正常工作：
+验证 `vscreen` 在 KDE X11 下正常工作（`vscreen 1` / `2` 的 1920 档位自动应用 `100%` 缩放，`vscreen 3` / `4` 的 2560 档位自动应用 `150%` 缩放，跨缩放档切换时自动同步更新 `kdeglobals`、`kcmfonts`、`kcminputrc`、`xrdb`、`xsettingsd` 与 Plasma 面板）：
 
 ```bash
 vscreen status

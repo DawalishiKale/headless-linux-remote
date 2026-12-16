@@ -222,6 +222,107 @@ def get_xrandr_state(env: dict) -> Tuple[int, List[MonitorInfo]]:
     return 0, monitors
 
 
+def _is_kde_session(env: dict) -> bool:
+    desktop = (env.get("XDG_CURRENT_DESKTOP") or env.get("DESKTOP_SESSION") or "").lower()
+    if "kde" in desktop or "plasma" in desktop:
+        return True
+    return shutil.which("kwriteconfig5") is not None
+
+
+def _format_scale(scale: float) -> str:
+    if abs(scale - round(scale)) < 1e-6:
+        return str(int(round(scale)))
+    return f"{scale:g}"
+
+
+def apply_x11_scale(env: dict, connector: str, scale: float, dry_run: bool = False) -> bool:
+    """Apply X11/KDE DPI, cursor size, xsettingsd, and Plasma panel scaling.
+
+    Returns True if the scale changed and live desktop services were reloaded.
+    """
+    prev_scale = _detect_x11_scale(env)
+    dpi = int(round(96.0 * scale))
+    cursor_size = int(round(24.0 * scale))
+    scale_str = _format_scale(scale)
+    changed = abs(prev_scale - scale) >= 0.01
+
+    if dry_run:
+        note = "reload" if changed else "unchanged"
+        print(f"[dry-run] Apply X11/KDE scale: {connector}={scale_str} ({int(round(scale * 100))}%, DPI={dpi}, cursor={cursor_size}, {note})")
+        return changed
+
+    # 1. Persist KDE Plasma 5 scaling configs if available.
+    if _is_kde_session(env) and shutil.which("kwriteconfig5"):
+        run_cmd(["kwriteconfig5", "--file", "kdeglobals", "--group", "KScreen", "--key", "ScaleFactor", scale_str], env, check=False)
+        run_cmd(["kwriteconfig5", "--file", "kdeglobals", "--group", "KScreen", "--key", "ScreenScaleFactors", f"{connector}={scale_str};"], env, check=False)
+        run_cmd(["kwriteconfig5", "--file", "kcmfonts", "--group", "General", "--key", "forceFontDPI", str(dpi)], env, check=False)
+        run_cmd(["kwriteconfig5", "--file", "kcminputrc", "--group", "Mouse", "--key", "cursorSize", str(cursor_size)], env, check=False)
+
+    # 2. Update live X11 xrdb resources (Xft.dpi + Xcursor.size).
+    if shutil.which("xrdb"):
+        subprocess.run(
+            ["xrdb", "-merge"],
+            input=f"Xft.dpi: {dpi}\nXcursor.size: {cursor_size}\n",
+            env=env,
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+    # 3. Update xsettingsd for live GTK / Chromium / Electron DPI scaling.
+    xsettings_path = os.path.expanduser("~/.config/xsettingsd/xsettingsd.conf")
+    if os.path.exists(xsettings_path):
+        try:
+            with open(xsettings_path, "r", encoding="utf-8") as f:
+                xtxt = f.read()
+            unscaled_dpi = dpi * 1024
+            if re.search(r"^Gdk/UnscaledDPI\s+\d+", xtxt, re.MULTILINE):
+                xtxt = re.sub(r"^Gdk/UnscaledDPI\s+\d+", f"Gdk/UnscaledDPI {unscaled_dpi}", xtxt, flags=re.MULTILINE)
+            else:
+                xtxt += f"\nGdk/UnscaledDPI {unscaled_dpi}\n"
+            if re.search(r"^Gtk/CursorThemeSize\s+\d+", xtxt, re.MULTILINE):
+                xtxt = re.sub(r"^Gtk/CursorThemeSize\s+\d+", f"Gtk/CursorThemeSize {cursor_size}", xtxt, flags=re.MULTILINE)
+            else:
+                xtxt += f"Gtk/CursorThemeSize {cursor_size}\n"
+            with open(xsettings_path, "w", encoding="utf-8") as f:
+                f.write(xtxt)
+            run_cmd(["pkill", "-HUP", "-x", "xsettingsd"], env, check=False)
+        except OSError:
+            pass
+
+    if not changed:
+        return False
+
+    # 4. Update systemd user & D-Bus activation environment for newly launched apps and plasmashell.
+    qt_factor = f"{connector}={scale_str};"
+    if shutil.which("systemctl"):
+        run_cmd(
+            ["systemctl", "--user", "set-environment", f"QT_SCREEN_SCALE_FACTORS={qt_factor}", f"XCURSOR_SIZE={cursor_size}"],
+            env,
+            check=False,
+        )
+    if shutil.which("dbus-update-activation-environment"):
+        upd_env = env.copy()
+        upd_env["QT_SCREEN_SCALE_FACTORS"] = qt_factor
+        upd_env["XCURSOR_SIZE"] = str(cursor_size)
+        run_cmd(
+            ["dbus-update-activation-environment", "--systemd", "QT_SCREEN_SCALE_FACTORS", "XCURSOR_SIZE"],
+            upd_env,
+            check=False,
+        )
+
+    # 5. Reload Plasma panel & KWin on KDE so dock/tray/titlebars reflect the new scale immediately.
+    if _is_kde_session(env):
+        if shutil.which("qdbus"):
+            run_cmd(["qdbus", "org.kde.KWin", "/KWin", "reconfigure"], env, check=False)
+        if shutil.which("systemctl"):
+            chk = run_cmd(["systemctl", "--user", "is-active", "plasma-plasmashell.service"], env, check=False)
+            if chk.returncode == 0:
+                run_cmd(["systemctl", "--user", "restart", "plasma-plasmashell.service"], env, check=False)
+    return True
+
+
 def apply_xrandr_config(env: dict, entries: List[Tuple[int, int, float, bool, str, str]]) -> None:
     """entries: list of (x, y, scale, primary, connector, mode_id)"""
     _, current = get_xrandr_state(env)
@@ -230,11 +331,15 @@ def apply_xrandr_config(env: dict, entries: List[Tuple[int, int, float, bool, st
     for mon in current:
         if mon.connector not in keep:
             cmd.extend(["--output", mon.connector, "--off"])
-    for x, y, _scale, primary, conn, mode_id in entries:
+    primary_scale: Optional[Tuple[str, float]] = None
+    for x, y, scale, primary, conn, mode_id in entries:
         cmd.extend(["--output", conn, "--mode", mode_id, "--pos", f"{int(x)}x{int(y)}"])
         if primary:
             cmd.append("--primary")
+            primary_scale = (conn, float(scale))
     run_cmd(cmd, env)
+    if primary_scale is not None:
+        apply_x11_scale(env, primary_scale[0], primary_scale[1], dry_run=False)
 
 
 def get_mutter_state(env: dict) -> Tuple[int, List[MonitorInfo]]:
@@ -725,7 +830,7 @@ def cmd_solo(env: dict, args: argparse.Namespace) -> None:
     if args.scale is not None:
         scale = float(args.scale)
     else:
-        scale = 1.0
+        scale = default_scale_for_mode(env, vw)
 
     if vout == "HDMI-1" and read_drm_status(args.connector) != "connected":
         set_drm_status(args.connector, "on", dry_run=args.dry_run)
@@ -737,8 +842,11 @@ def cmd_solo(env: dict, args: argparse.Namespace) -> None:
                 time.sleep(0.2)
 
     v_mode_id = ensure_virtual_mode(env, vout, vw, vh, vr, dry_run=args.dry_run)
+    backend_name = "Mutter" if use_mutter_backend(env) else "XRandR"
     if args.dry_run:
-        print(f"[dry-run] Apply Mutter: {vout} {vw}x{vh}@{int(round(scale * 100))}% solo primary (0,0), disable other outputs")
+        print(f"[dry-run] Apply {backend_name}: {vout} {vw}x{vh}@{int(round(scale * 100))}% solo primary (0,0), disable other outputs")
+        if not use_mutter_backend(env):
+            apply_x11_scale(env, vout, scale, dry_run=True)
         migrate_windows(env, 0, 0, vw, vh, dry_run=True)
         return
 
@@ -761,10 +869,17 @@ PRESETS = {
 }
 
 
+def default_scale_for_mode(env: dict, width: int) -> float:
+    # On KDE / XRandR, 2560+ high-DPI presets default to 150% while 1920 presets stay at 100%.
+    if not use_mutter_backend(env) and width >= 2560:
+        return 1.5
+    return 1.0
+
+
 def cmd_set_mode(env: dict, args: argparse.Namespace, res_spec: str) -> None:
     serial, monitors = get_mutter_state(env)
     if not monitors:
-        raise RuntimeError("No monitors reported by Mutter")
+        raise RuntimeError("No monitors reported by display backend")
 
     if res_spec in PRESETS:
         tw, th, tr = PRESETS[res_spec]
@@ -786,9 +901,12 @@ def cmd_set_mode(env: dict, args: argparse.Namespace, res_spec: str) -> None:
     if not mode_id:
         mode_id = ensure_virtual_mode(env, target.connector, tw, th, tr, dry_run=args.dry_run)
 
-    scale = float(args.scale) if args.scale is not None else 1.0
+    scale = float(args.scale) if args.scale is not None else default_scale_for_mode(env, tw)
+    backend_name = "Mutter" if use_mutter_backend(env) else "XRandR"
     if args.dry_run:
-        print(f"[dry-run] Apply Mutter: {target.connector} {tw}x{th}@{int(round(scale * 100))}% solo primary (0,0)")
+        print(f"[dry-run] Apply {backend_name}: {target.connector} {tw}x{th}@{int(round(scale * 100))}% solo primary (0,0)")
+        if not use_mutter_backend(env):
+            apply_x11_scale(env, target.connector, scale, dry_run=True)
         migrate_windows(env, 0, 0, tw, th, dry_run=True)
         return
 
@@ -828,12 +946,14 @@ def main() -> None:
     parser.add_argument("--connector", default=VIRTUAL_DRM_DEFAULT, help=f"DRM sysfs connector (default: {VIRTUAL_DRM_DEFAULT})")
     parser.add_argument("--output", default=None, help="Virtual output name (auto-detects DP-0 or HDMI-1)")
     parser.add_argument("--primary", action="store_true", help="On 'on', make virtual screen primary and migrate all windows to it")
-    parser.add_argument("--scale", type=float, choices=[1.0, 2.0], default=None, help="Integer HiDPI scale for 'solo' (1 or 2; default: 1)")
+    parser.add_argument("--scale", type=float, default=None, help="Override display scale (e.g. 1.0, 1.5, 2.0; on KDE/XRandR defaults to 1.5 for >=2560w and 1.0 for 1920w)")
     parser.add_argument("--force", action="store_true", help="Allow turning off virtual screen even with no physical monitor")
     parser.add_argument("--reset-drm", action="store_true", help="On 'off', also reset DRM sysfs status to 'detect' (requires sudo)")
     parser.add_argument("--dry-run", action="store_true", help="Preview actions without changing displays or windows")
 
     args = parser.parse_args()
+    if args.scale is not None and not (1.0 <= args.scale <= 3.0):
+        parser.error("--scale must be between 1.0 and 3.0")
     global _BACKEND_OVERRIDE
     _BACKEND_OVERRIDE = None if args.backend == "auto" else args.backend
     env = detect_env()

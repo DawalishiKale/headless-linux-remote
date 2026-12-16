@@ -78,10 +78,10 @@ mkdir -p ~/.local/bin
 ln -sfn "$(pwd)/scripts/vscreen" ~/.local/bin/vscreen
 
 vscreen status    # 查看当前显示器与窗口几何信息
-vscreen 1         # 1920x1080（本地 1080p 实体屏）
-vscreen 2         # 1920x990（1080p 控制端最大化视口）
-vscreen 3         # 2560x1486（2560x1600@150% Win11 控制端最大化视口）
-vscreen 4         # 2560x1600
+vscreen 1         # 1920x1080（本地 1080p 实体屏，KDE 下自动 100% 缩放）
+vscreen 2         # 1920x990（1080p 控制端最大化视口，KDE 下自动 100% 缩放）
+vscreen 3         # 2560x1486（2560x1600@150% Win11 控制端最大化视口，KDE 下自动 150% 缩放）
+vscreen 4         # 2560x1600（KDE 下自动 150% 缩放）
 ```
 
 完整端口识别与排障见 [docs/nvidia-headless-edid.md](docs/nvidia-headless-edid.md)。若控制端为 `2560×1600 @ 150%` 高分屏且需要被控端原生 150% 清晰缩放，可按 [docs/kde-x11-150-scaling.md](docs/kde-x11-150-scaling.md) 迁移至 KDE Plasma（X11）。若主机使用核显空闲 DRM 接口，可使用 `./scripts/virtual-display.sh` 或 `vscreen on` / `off` / `solo`。
