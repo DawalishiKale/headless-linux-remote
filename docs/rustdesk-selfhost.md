@@ -50,7 +50,9 @@
 
 ## 4. 跨公网自建中继服务器（`hbbs` + `hbbr`）
 
-如需脱离局域网远程连接，可在具有公网 IP 的 Linux 服务器上部署 `docker/rustdesk-server/docker-compose.yml`。
+> 若希望使用 [KomeijiReimu/rustdesk](https://github.com/KomeijiReimu/rustdesk) 的 **同 ID 局域网 `LAN/WebRTC` 自动直连 + 跨公网中继兜底**，请直接按 [docs/rustdesk-lan-webrtc.md](rustdesk-lan-webrtc.md) 部署原生 `1.1.16` `.deb` 包与 `rd-lan-policy`（`TCP 21121`）。
+
+如需纯 Docker 部署跨公网中继，可在具有公网 IP 的 Linux 服务器上使用 `docker/rustdesk-server/docker-compose.yml`。
 
 ### 4.1 放行云服务器防火墙 / 安全组端口
 

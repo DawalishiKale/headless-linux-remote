@@ -1,13 +1,13 @@
 # headless-linux-remote
 
-面向无显示器 Ubuntu X11 工作站与 Windows WSL2 笔记本的远程访问工具集与配置手册，覆盖 NVIDIA `CustomEDID` 持久化无头显示、4 档分辨率热切换与窗口适配、无头防休眠、RustDesk（含 [KomeijiReimu/rustdesk](https://github.com/KomeijiReimu/rustdesk) 分支）高清局域网直连/自建中继，以及双机 Clash TUN 下的 WSL2 互通与双网卡分流。
+面向无显示器 Ubuntu X11 工作站与 Windows WSL2 笔记本的远程访问工具集与配置手册，覆盖 NVIDIA `CustomEDID` 持久化无头显示、4 档分辨率热切换与窗口适配、无头防休眠、RustDesk（含 [KomeijiReimu/rustdesk](https://github.com/KomeijiReimu/rustdesk) 的 `LAN/WebRTC` 局域网直连与自建中继），以及双机 Clash TUN 下的 WSL2 互通与双网卡分流。
 
 ## 核心能力
 
 - **NVIDIA 单屏持久化无头与 4 档分辨率切换**（`scripts/generate-edid.py`、`scripts/vscreen`、`docs/nvidia-headless-edid.md`）：生成 128 字节 4 档 `CustomEDID`（`1920×1080`、`1920×990`、`2560×1486`、`2560×1600`），配合 Xorg `ConnectedMonitor` 在拔掉实体屏或无头开机时维持显示输出；`vscreen 1`~`4` 一键切换分辨率并自动调整、重新最大化所有可见窗口。
 - **核显 DRM 虚拟显示器**（`scripts/virtual-display.sh`、`scripts/vscreen`）：通过 Linux DRM/KMS 激活空闲显示接口并生成 GRUB 开机参数，适用于带空闲核显接口（如 `HDMI-A-1`）的 X11 主机。
 - **Ubuntu 无头主机基础配置**（`scripts/headless-ubuntu-setup.sh`）：启用 `ssh.service`、屏蔽系统自动休眠（`sleep/suspend/hibernate`），并将 GDM 登录界面固定为 X11（`WaylandEnable=false`）。
-- **RustDesk 局域网直连与自建中继**（`docs/rustdesk-selfhost.md`、`docker/rustdesk-server/`）：提供基于 [KomeijiReimu/rustdesk](https://github.com/KomeijiReimu/rustdesk) 的 TCP `21118` 局域网直连、1:1 最大化视口与 `VP9 / 4:4:4` 清晰度调优、Linux 命令行配置，以及带 `-k _` 密钥校验的 `hbbs` + `hbbr` Docker Compose 模板。
+- **RustDesk 自建中继与 LAN/WebRTC 局域网直连**（`docs/rustdesk-lan-webrtc.md`、`docs/rustdesk-selfhost.md`、`docker/rustdesk-server/`）：覆盖原生 `hbbs`/`hbbr` `1.1.16` + `rd-lan-policy`（`TCP 21121`）授权部署（同 ID 局域网自动切换点对点 WebRTC、跨公网自动走中继）、多网卡与 Docker 网桥 `MASQUERADE` 冲突修复、1:1 最大化视口与 `H265` 60 FPS 硬编调优，以及可选 Docker Compose 中继模板。
 - **WSL2 Mirrored 防火墙与双机 Clash TUN 互通**（`scripts/wsl-mirrored-ssh-firewall.ps1`、`docs/wsl2-clash-tun.md`）：放行 Windows Hyper-V 防火墙 SSH 入站端口，解决开启 Clash Verge Rev TUN 后的 MTU `1500` 超时问题。
 - **双网卡局域网分流**（`docs/dual-nic-lan-split.md`）：通过 NetworkManager 将远控专用 Wi-Fi 设为纯局域网通道，保持有线网卡作为唯一默认外网出口。
 
@@ -27,7 +27,8 @@
 │       └── .env.example              # 中继服务器公网地址示例
 └── docs/
     ├── nvidia-headless-edid.md       # NVIDIA ConnectedMonitor + 4 档 CustomEDID 无头完整流程
-    ├── rustdesk-selfhost.md          # RustDesk（KomeijiReimu 分支）直连、1:1 调优与自建中继
+    ├── rustdesk-lan-webrtc.md        # 自建 hbbs/hbbr 1.1.16 + rd-lan-policy 实现 LAN/WebRTC 直连与 Docker 冲突修复
+    ├── rustdesk-selfhost.md          # RustDesk 局域网 IP 直连、1:1 视口调优与 Docker 中继模板
     ├── wsl2-clash-tun.md             # WSL2 mirrored + 双机 Clash TUN（MTU 1500）配置
     └── dual-nic-lan-split.md         # 双网卡分流：有线上网 + Wi-Fi 专用局域网远控
 ```
@@ -83,17 +84,22 @@ vscreen 4         # 2560x1600
 
 完整端口识别与排障见 [docs/nvidia-headless-edid.md](docs/nvidia-headless-edid.md)。若主机使用核显空闲 DRM 接口，可使用 `./scripts/virtual-display.sh` 或 `vscreen on` / `off` / `solo`。
 
-### 3. 配置 RustDesk（[KomeijiReimu/rustdesk](https://github.com/KomeijiReimu/rustdesk)）
+### 3. 配置 RustDesk（[KomeijiReimu/rustdesk](https://github.com/KomeijiReimu/rustdesk) + `LAN/WebRTC`）
 
-1. 在控制端与被控端安装 [KomeijiReimu/rustdesk](https://github.com/KomeijiReimu/rustdesk)（或官方 RustDesk）。
-2. 在 Ubuntu 被控端启用 IP 直连（TCP `21118`）、设置固定密码，并按需在 `~/.config/rustdesk/RustDesk_local.toml` 的 `[options]` 下添加 `lang = 'cn'`：
+1. 在控制端与被控端安装 [KomeijiReimu/rustdesk](https://github.com/KomeijiReimu/rustdesk) `1.5.5-5` 或更高版本。
+2. 在云服务器部署原生 `hbbs`/`hbbr` `1.1.16` 与 `rd-lan-policy`（`TCP 21121`），放行安全组 `TCP 21115-21117,21121` 与 `UDP 21116`，完整步骤见 [docs/rustdesk-lan-webrtc.md](docs/rustdesk-lan-webrtc.md)。
+3. 在 Ubuntu 被控端设置自建服务器、固定密码与简体中文（`~/.config/rustdesk/RustDesk_local.toml` 的 `[options]` 下添加 `lang = 'cn'`）：
    ```bash
+   sudo rustdesk --option custom-rendezvous-server <SERVER_IP>
+   sudo rustdesk --option relay-server <SERVER_IP>
+   sudo rustdesk --option key '<HBBS_PUBKEY>'
    sudo rustdesk --password '<YOUR_PASSWORD>'
    sudo rustdesk --option verification-method use-permanent-password
+   sudo systemctl restart rustdesk
    ```
-3. 控制端连接后，在顶部显示器菜单选择 **原始尺寸**、**最佳画质**、**真彩模式 (4:4:4)** 与 **`VP9`**，最大化窗口使用 `vscreen 2` 或 `vscreen 3` 实现 1:1 像素对齐。
+4. 控制端填入同一 ID/中继服务器与 Key（API 服务器留空，取消勾选 WebSocket），通过被控端设备 ID 连接；连接后在顶部显示器菜单选择 **原始尺寸**、自定义帧率 **60**，并按需选择 **`H265`**（NVIDIA 硬编稳 60 FPS）或 **`VP9 + 4:4:4`**，配合 `vscreen 2` / `vscreen 3` 实现 1:1 像素对齐。
 
-IP 白名单与可选自建中继（`docker/rustdesk-server/docker-compose.yml`）步骤见 [docs/rustdesk-selfhost.md](docs/rustdesk-selfhost.md)。
+多网卡 / Docker 网桥导致的 `LAN/WebRTC` 回退修复见 [docs/rustdesk-lan-webrtc.md](docs/rustdesk-lan-webrtc.md)；局域网 IP 直连与 Docker 中继部署见 [docs/rustdesk-selfhost.md](docs/rustdesk-selfhost.md)。
 
 ### 4. Windows WSL2（Mirrored 模式）SSH 放行与 Clash TUN
 
