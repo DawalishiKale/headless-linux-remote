@@ -74,9 +74,9 @@ xrandr --current
 
 `DP-3` 下应原生列出全部 4 个模式（`1920x1080` 带 `+` 为首选）。
 
-## 4. 使用 `vscreen` 与 GNOME 快捷键切换档位
+## 4. 使用 `vscreen` 与桌面快捷键切换档位
 
-软链接 `vscreen`：
+软链接 `vscreen`（自动识别 GNOME Mutter 与 KDE / 通用 X11 `xrandr` 后端）：
 
 ```bash
 mkdir -p ~/.local/bin
@@ -93,10 +93,10 @@ vscreen 4    # 2560x1600
 vscreen status
 ```
 
-在 GNOME 中可将 `vscreen 1`~`4` 绑定到 `Ctrl+Alt+1`~`Ctrl+Alt+4`（设置 → 键盘 → 自定义快捷键，命令填 `/home/<USER>/.local/bin/vscreen 1` 等）。
+在 GNOME 中可将 `vscreen 1`~`4` 绑定到 `Ctrl+Alt+1`~`Ctrl+Alt+4`（设置 → 键盘 → 自定义快捷键，命令填 `/home/<USER>/.local/bin/vscreen 1` 等）；KDE Plasma（X11）下的 150% 原生缩放与快捷键配置见 [docs/kde-x11-150-scaling.md](kde-x11-150-scaling.md)。
 
 ## 5. 与实体显示器混用时的注意事项
 
 - 当 `DP-3` 切到 `2560×1486` 或 `2560×1600` 且 **1080p 实体屏仍插在该接口上** 时，实体屏会因超出物理上限而显示「输入信号超出范围」，远程画面不受影响。
 - 拔掉实体屏后远程画面保持在线；重新插回 1080p 实体屏前（或插回后遇到超范围提示时），按 **`Ctrl+Alt+1`** 或执行 `vscreen 1` 切回 `1920×1080` 即可点亮实体屏。
-- 切勿在 X11 下同时启用 `x11-randr-fractional-scaling`，该选项会放大 X11 帧缓冲尺寸并导致 RustDesk 画面溢出或模糊。
+- 在 GNOME X11 下切勿同时启用 `x11-randr-fractional-scaling`，该选项会放大 X11 帧缓冲尺寸并导致 RustDesk 画面溢出或模糊；若需要原生 150% 缩放，请参考 [docs/kde-x11-150-scaling.md](kde-x11-150-scaling.md) 迁移至 KDE Plasma（X11）。
