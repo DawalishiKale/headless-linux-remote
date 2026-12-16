@@ -1,0 +1,721 @@
+#!/usr/bin/python3
+"""
+vscreen - Manage X11 software virtual display + automatic window migration on GNOME/Mutter.
+
+Default behavior:
+  - Physical monitor connected + `vscreen on`:
+      Enable virtual display (HDMI-1) at 2560x1600@60 (100% scale, primary),
+      keep physical monitor as secondary, and move/fit all open windows onto HDMI-1.
+  - Headless (no physical monitor) + `vscreen on` (or `vscreen headless`):
+      Enable virtual display (HDMI-1) solo at 1920x990@60 (100% scale, primary),
+      and fit all open windows inside 1920x990.
+  - `vscreen off`:
+      Disable virtual display, promote physical monitor to sole primary (1920x1080, 100%),
+      and move/resize/re-maximize all open windows cleanly onto the physical monitor.
+"""
+
+import argparse
+import ctypes
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+from gi.repository import Gio, GLib
+
+
+VIRTUAL_DRM_DEFAULT = "card1-HDMI-A-1"
+VIRTUAL_OUT_CANDIDATES = ("DP-0", "HDMI-1")
+DUAL_RES_DEFAULT = (1920, 990, 60)
+HEADLESS_RES_DEFAULT = (1920, 990, 60)
+
+
+@dataclass
+class MonitorInfo:
+    connector: str
+    vendor: str
+    product: str
+    modes: List[Tuple[str, int, int, float, bool, bool]]  # (id, w, h, rate, is_current, is_preferred)
+    active: bool = False
+    primary: bool = False
+    x: int = 0
+    y: int = 0
+    scale: float = 1.0
+
+
+@dataclass
+class WindowInfo:
+    wid: int
+    x: int
+    y: int
+    w: int
+    h: int
+    max_h: bool
+    max_v: bool
+    fullscreen: bool
+    title: str
+
+
+def detect_env() -> dict:
+    env = os.environ.copy()
+    uid = os.getuid()
+    if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        bus = f"/run/user/{uid}/bus"
+        if os.path.exists(bus):
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+
+    if not env.get("DISPLAY"):
+        for cand in (":1", ":0"):
+            test_env = env.copy()
+            test_env["DISPLAY"] = cand
+            if subprocess.run(["xrandr", "--current"], env=test_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                env["DISPLAY"] = cand
+                break
+        else:
+            env["DISPLAY"] = ":0"
+    return env
+
+
+def run_cmd(cmd: List[str], env: dict, check: bool = True, capture: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        env=env,
+        check=check,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+    )
+
+
+def _mutter_proxy(env: dict) -> Gio.DBusProxy:
+    if env.get("DBUS_SESSION_BUS_ADDRESS"):
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    return Gio.DBusProxy.new_sync(
+        bus,
+        Gio.DBusProxyFlags.NONE,
+        None,
+        "org.gnome.Mutter.DisplayConfig",
+        "/org/gnome/Mutter/DisplayConfig",
+        "org.gnome.Mutter.DisplayConfig",
+        None,
+    )
+
+
+def get_mutter_state(env: dict) -> Tuple[int, List[MonitorInfo]]:
+    proxy = _mutter_proxy(env)
+    serial, raw_monitors, raw_logical, _props = proxy.call_sync(
+        "GetCurrentState", None, Gio.DBusCallFlags.NONE, -1, None
+    ).unpack()
+
+    monitors: List[MonitorInfo] = []
+    for (conn, vendor, product, _serial_no), raw_modes, _mprops in raw_monitors:
+        modes = []
+        for mode_id, mw, mh, rate, _pref_scale, _sup_scales, flags in raw_modes:
+            is_cur = bool(flags.get("is-current", False))
+            is_pref = bool(flags.get("is-preferred", False))
+            modes.append((mode_id, int(mw), int(mh), float(rate), is_cur, is_pref))
+        monitors.append(MonitorInfo(connector=conn, vendor=vendor, product=product, modes=modes))
+
+    mon_map = {m.connector: m for m in monitors}
+    for lx, ly, lscale, _transform, lprim, attached, _lprops in raw_logical:
+        for conn, _v, _p, _s in attached:
+            if conn in mon_map:
+                mon = mon_map[conn]
+                mon.active = True
+                mon.primary = bool(lprim)
+                mon.x = int(lx)
+                mon.y = int(ly)
+                mon.scale = float(lscale)
+
+    return int(serial), monitors
+
+
+def apply_mutter_config(env: dict, serial: int, entries: List[Tuple[int, int, float, bool, str, str]]) -> None:
+    """entries: list of (x, y, scale, primary, connector, mode_id)"""
+    proxy = _mutter_proxy(env)
+    logical_list = [
+        (int(x), int(y), float(scale), 0, bool(primary), [(conn, mode_id, {})])
+        for x, y, scale, primary, conn, mode_id in entries
+    ]
+    variant = GLib.Variant(
+        "(uua(iiduba(ssa{sv}))a{sv})",
+        (int(serial), 2, logical_list, {}),
+    )
+    proxy.call_sync("ApplyMonitorsConfig", variant, Gio.DBusCallFlags.NONE, -1, None)
+
+
+def drm_status_path(connector: str) -> str:
+    return f"/sys/class/drm/{connector}/status"
+
+
+def read_drm_status(connector: str) -> str:
+    path = drm_status_path(connector)
+    if not os.path.exists(path):
+        return "missing"
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def set_drm_status(connector: str, value: str, dry_run: bool = False) -> None:
+    path = drm_status_path(connector)
+    if dry_run:
+        print(f"[dry-run] echo {value} | sudo tee {path}")
+        return
+    if not os.path.exists(path):
+        raise RuntimeError(f"DRM connector path not found: {path}")
+    if os.geteuid() == 0:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(value + "\n")
+    else:
+        proc = subprocess.run(
+            ["sudo", "tee", path],
+            input=value + "\n",
+            text=True,
+            stdout=subprocess.DEVNULL,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to write '{value}' to {path}")
+
+
+def resolve_virtual_output(monitors: List[MonitorInfo], explicit_output: Optional[str]) -> str:
+    if explicit_output:
+        return explicit_output
+    conns = {m.connector for m in monitors}
+    for cand in VIRTUAL_OUT_CANDIDATES:
+        if cand in conns:
+            return cand
+    return "HDMI-1"
+
+
+def ensure_virtual_mode(env: dict, output: str, width: int, height: int, rate: int, dry_run: bool = False) -> str:
+    # First check if the requested resolution is already natively provided by the monitor's EDID.
+    _, monitors = get_mutter_state(env)
+    vmon = next((mon for mon in monitors if mon.connector == output), None)
+    if vmon:
+        for mid, mw, mh, _, _, _ in vmon.modes:
+            if mw == width and mh == height:
+                return mid
+
+    cvt_out = run_cmd(["cvt", "-r", str(width), str(height), str(rate)], env).stdout
+    m = re.search(r'^Modeline\s+"([^"]+)"\s+(.+)$', cvt_out, re.MULTILINE)
+    if not m:
+        raise RuntimeError(f"Failed to compute CVT modeline for {width}x{height}@{rate}")
+    mode_name = m.group(1)
+    mode_params = m.group(2).split()
+
+    if dry_run:
+        print(f"[dry-run] xrandr --newmode {mode_name} {' '.join(mode_params)}")
+        print(f"[dry-run] xrandr --addmode {output} {mode_name}")
+        return f"{width}x{height}@{rate}"
+
+    cur = run_cmd(["xrandr", "--current"], env).stdout
+    if f"  {mode_name} " not in cur:
+        run_cmd(["xrandr", "--newmode", mode_name, *mode_params], env, check=False)
+    run_cmd(["xrandr", "--addmode", output, mode_name], env, check=False)
+
+    # Wait briefly for Mutter to pick up the newly added mode on `output`.
+    for _ in range(15):
+        _, monitors = get_mutter_state(env)
+        vmon = next((mon for mon in monitors if mon.connector == output), None)
+        if vmon:
+            for mid, mw, mh, _, _, _ in vmon.modes:
+                if mw == width and mh == height:
+                    return mid
+        time.sleep(0.2)
+    raise RuntimeError(f"Mode {width}x{height} did not appear on {output} in Mutter")
+
+
+def pick_physical_mode(mon: MonitorInfo) -> Tuple[str, int, int]:
+    # 1. Keep current mode if >= 1920x1080.
+    for mid, mw, mh, _, is_cur, _ in mon.modes:
+        if is_cur and mw >= 1920 and mh >= 1080:
+            return mid, mw, mh
+    # 2. Prefer 1920x1080@60 if available.
+    for mid, mw, mh, rate, _, _ in mon.modes:
+        if mw == 1920 and mh == 1080 and rate >= 59.0:
+            return mid, mw, mh
+    # 3. Use preferred mode only if > 1024x768 (avoid NVIDIA no-EDID 1024x768 fallback).
+    for mid, mw, mh, _, _, is_pref in mon.modes:
+        if is_pref and (mw > 1024 or mh > 768):
+            return mid, mw, mh
+    # 4. Otherwise pick the highest available resolution (e.g. 1600x900 when EDID fails).
+    best = max(mon.modes, key=lambda m: (m[1] * m[2], m[3]))
+    return best[0], best[1], best[2]
+
+
+# --- EWMH Window Migration via libX11 + xdotool ---
+
+class XClientMessageData(ctypes.Union):
+    _fields_ = [("b", ctypes.c_char * 20), ("s", ctypes.c_short * 10), ("l", ctypes.c_long * 5)]
+
+
+class XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("data", XClientMessageData),
+    ]
+
+
+class EwmhHelper:
+    def __init__(self, display_name: str):
+        self.x11 = ctypes.CDLL("libX11.so.6")
+        self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self.x11.XOpenDisplay.restype = ctypes.c_void_p
+        self.x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        self.x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        self.x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        self.x11.XInternAtom.restype = ctypes.c_ulong
+        self.x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        self.x11.XSendEvent.restype = ctypes.c_int
+        self.x11.XFlush.argtypes = [ctypes.c_void_p]
+        self.x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        self.dpy = self.x11.XOpenDisplay(display_name.encode("utf-8"))
+        if not self.dpy:
+            raise RuntimeError(f"Cannot open X11 display {display_name}")
+        self.root = self.x11.XDefaultRootWindow(self.dpy)
+        self.atom_wm_state = self.x11.XInternAtom(self.dpy, b"_NET_WM_STATE", 0)
+        self.atom_max_h = self.x11.XInternAtom(self.dpy, b"_NET_WM_STATE_MAXIMIZED_HORZ", 0)
+        self.atom_max_v = self.x11.XInternAtom(self.dpy, b"_NET_WM_STATE_MAXIMIZED_VERT", 0)
+        self.atom_fs = self.x11.XInternAtom(self.dpy, b"_NET_WM_STATE_FULLSCREEN", 0)
+
+    def send_wm_state(self, wid: int, action: int, atom1: int, atom2: int = 0) -> None:
+        # action: 0 = REMOVE, 1 = ADD, 2 = TOGGLE
+        ev = XClientMessageEvent()
+        ev.type = 33  # ClientMessage
+        ev.window = wid
+        ev.message_type = self.atom_wm_state
+        ev.format = 32
+        ev.data.l[0] = action
+        ev.data.l[1] = atom1
+        ev.data.l[2] = atom2
+        ev.data.l[3] = 2  # source indication: pager
+        mask = (1 << 20) | (1 << 19)  # SubstructureRedirectMask | SubstructureNotifyMask
+        self.x11.XSendEvent(self.dpy, self.root, 0, mask, ctypes.byref(ev))
+        self.x11.XFlush(self.dpy)
+
+    def close(self) -> None:
+        if self.dpy:
+            self.x11.XCloseDisplay(self.dpy)
+            self.dpy = None
+
+
+def list_normal_windows(env: dict) -> List[WindowInfo]:
+    res = run_cmd(["xprop", "-root", "_NET_CLIENT_LIST"], env, check=False)
+    if res.returncode != 0:
+        return []
+    wids = [int(h, 16) for h in re.findall(r"0x[0-9a-fA-F]+", res.stdout)]
+    windows: List[WindowInfo] = []
+    skip_types = (
+        "_NET_WM_WINDOW_TYPE_DESKTOP",
+        "_NET_WM_WINDOW_TYPE_DOCK",
+        "_NET_WM_WINDOW_TYPE_SPLASH",
+        "_NET_WM_WINDOW_TYPE_NOTIFICATION",
+        "_NET_WM_WINDOW_TYPE_TOOLTIP",
+        "_NET_WM_WINDOW_TYPE_POPUP_MENU",
+        "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
+    )
+
+    for wid in wids:
+        p = run_cmd(
+            ["xprop", "-id", hex(wid), "_NET_WM_WINDOW_TYPE", "_NET_WM_STATE", "_NET_WM_NAME"],
+            env,
+            check=False,
+        )
+        if p.returncode != 0:
+            continue
+        txt = p.stdout
+        if any(t in txt for t in skip_types):
+            continue
+        if "_NET_WM_STATE_SKIP_TASKBAR" in txt or "_NET_WM_STATE_SKIP_PAGER" in txt:
+            continue
+        if "_NET_WM_STATE_HIDDEN" in txt:
+            continue
+
+        info = run_cmd(["xwininfo", "-id", hex(wid)], env, check=False)
+        if info.returncode != 0:
+            continue
+        vals = {}
+        for k in ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height"):
+            m = re.search(rf"{k}:\s+(-?\d+)", info.stdout)
+            if m:
+                vals[k] = int(m.group(1))
+        if len(vals) < 4 or vals["Width"] < 50 or vals["Height"] < 50:
+            continue
+
+        m_name = re.search(r'_NET_WM_NAME\([^)]+\)\s*=\s*"([^"]*)"', txt)
+        title = m_name.group(1) if m_name else ""
+        windows.append(WindowInfo(
+            wid=wid,
+            x=vals["Absolute upper-left X"],
+            y=vals["Absolute upper-left Y"],
+            w=vals["Width"],
+            h=vals["Height"],
+            max_h="_NET_WM_STATE_MAXIMIZED_HORZ" in txt,
+            max_v="_NET_WM_STATE_MAXIMIZED_VERT" in txt,
+            fullscreen="_NET_WM_STATE_FULLSCREEN" in txt,
+            title=title,
+        ))
+    return windows
+
+
+def migrate_windows(env: dict, target_x: int, target_y: int, target_w: int, target_h: int, dry_run: bool = False) -> int:
+    windows = list_normal_windows(env)
+    if not windows:
+        return 0
+    if dry_run:
+        print(f"[dry-run] Would migrate {len(windows)} window(s) into ({target_x},{target_y} {target_w}x{target_h})")
+        return len(windows)
+
+    # Usable margin inside target screen (leave room for GNOME top bar + left dock).
+    pad_left = 72
+    pad_top = 44
+    pad_right = 24
+    pad_bottom = 24
+    avail_w = max(400, target_w - pad_left - pad_right)
+    avail_h = max(300, target_h - pad_top - pad_bottom)
+
+    ewmh = EwmhHelper(env["DISPLAY"])
+    try:
+        # Pass 1: unmaximize/unfullscreen all windows so Mutter lets us move & resize them.
+        for win in windows:
+            if win.fullscreen:
+                ewmh.send_wm_state(win.wid, 0, ewmh.atom_fs)
+            if win.max_h or win.max_v:
+                ewmh.send_wm_state(win.wid, 0, ewmh.atom_max_h, ewmh.atom_max_v)
+        time.sleep(0.12)
+
+        # Pass 2: clamp size and move into target monitor bounds.
+        for win in windows:
+            new_w = min(win.w, avail_w)
+            new_h = min(win.h, avail_h)
+            if win.max_h or win.max_v or win.fullscreen:
+                # For maximized windows, put them cleanly inside target workarea before re-maximizing.
+                new_w = min(max(600, int(avail_w * 0.75)), avail_w)
+                new_h = min(max(400, int(avail_h * 0.75)), avail_h)
+                new_x = target_x + pad_left + max(0, (avail_w - new_w) // 2)
+                new_y = target_y + pad_top + max(0, (avail_h - new_h) // 2)
+            else:
+                # For floating windows, keep within target bounds.
+                in_x = target_x <= win.x < target_x + target_w
+                in_y = target_y <= win.y < target_y + target_h
+                base_x = win.x if in_x else target_x + pad_left + max(0, (avail_w - new_w) // 2)
+                base_y = win.y if in_y else target_y + pad_top + max(0, (avail_h - new_h) // 2)
+                max_x = target_x + target_w - pad_right - new_w
+                max_y = target_y + target_h - pad_bottom - new_h
+                new_x = max(target_x + pad_left, min(base_x, max_x))
+                new_y = max(target_y + pad_top, min(base_y, max_y))
+
+            run_cmd(["xdotool", "windowsize", str(win.wid), str(new_w), str(new_h)], env, check=False)
+            run_cmd(["xdotool", "windowmove", str(win.wid), str(new_x), str(new_y)], env, check=False)
+
+        time.sleep(0.12)
+
+        # Pass 3: restore maximized / fullscreen state on the new target monitor.
+        for win in windows:
+            if win.max_h and win.max_v:
+                ewmh.send_wm_state(win.wid, 1, ewmh.atom_max_h, ewmh.atom_max_v)
+            elif win.max_h:
+                ewmh.send_wm_state(win.wid, 1, ewmh.atom_max_h)
+            elif win.max_v:
+                ewmh.send_wm_state(win.wid, 1, ewmh.atom_max_v)
+            if win.fullscreen:
+                ewmh.send_wm_state(win.wid, 1, ewmh.atom_fs)
+    finally:
+        ewmh.close()
+    return len(windows)
+
+
+def parse_res(spec: str) -> Tuple[int, int, int]:
+    m = re.match(r"^(\d+)x(\d+)(?:@(\d+))?$", spec.strip())
+    if not m:
+        raise ValueError(f"Invalid resolution '{spec}', expected WxH or WxH@R (e.g. 2560x1600)")
+    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 60)
+
+
+def cmd_status(env: dict, args: argparse.Namespace) -> None:
+    _, monitors = get_mutter_state(env)
+    vout = resolve_virtual_output(monitors, args.output)
+    if vout == "HDMI-1":
+        drm_st = read_drm_status(args.connector)
+        print(f"DRM {args.connector}: {drm_st}")
+    print("Monitors:")
+    for mon in monitors:
+        cur = next(((mw, mh, rate) for _, mw, mh, rate, is_cur, _ in mon.modes if is_cur), None)
+        res_s = f"{cur[0]}x{cur[1]}@{cur[2]:.0f}Hz" if cur else "inactive"
+        role = "virtual" if mon.connector == vout else "physical"
+        flags = []
+        if mon.active:
+            flags.append(f"pos={mon.x},{mon.y}")
+            flags.append(f"scale={int(round(mon.scale * 100))}%")
+        if mon.primary:
+            flags.append("PRIMARY")
+        print(f"  - {mon.connector:<8} ({role:<8}) {res_s:<15} {' '.join(flags)}")
+
+    wins = list_normal_windows(env)
+    print(f"Visible normal windows: {len(wins)}")
+    for w in wins:
+        st = "MAX" if (w.max_h and w.max_v) else ("FS" if w.fullscreen else "FLOAT")
+        print(f"  - {hex(w.wid)} [{st:<5}] {w.w}x{w.h}+{w.x}+{w.y}  {w.title[:50]}")
+
+
+def cmd_on(env: dict, args: argparse.Namespace, force_headless_res: bool = False) -> None:
+    _, monitors = get_mutter_state(env)
+    vout = resolve_virtual_output(monitors, args.output)
+    phys = [m for m in monitors if m.connector != vout]
+
+    if args.res:
+        vw, vh, vr = parse_res(args.res)
+    elif force_headless_res or not phys:
+        vw, vh, vr = HEADLESS_RES_DEFAULT
+    else:
+        vw, vh, vr = DUAL_RES_DEFAULT
+
+    if vout == "HDMI-1" and read_drm_status(args.connector) != "connected":
+        set_drm_status(args.connector, "on", dry_run=args.dry_run)
+        if not args.dry_run:
+            for _ in range(15):
+                _, monitors = get_mutter_state(env)
+                if any(m.connector == vout for m in monitors):
+                    break
+                time.sleep(0.2)
+
+    v_mode_id = ensure_virtual_mode(env, vout, vw, vh, vr, dry_run=args.dry_run)
+    make_virtual_primary = args.primary or (not phys)
+
+    if args.dry_run:
+        if phys:
+            pm = phys[0]
+            _, pw, ph = pick_physical_mode(pm)
+            if make_virtual_primary:
+                print(f"[dry-run] Apply Mutter: {vout} {vw}x{vh} primary (0,0) + {pm.connector} {pw}x{ph} ({vw},0)")
+                migrate_windows(env, 0, 0, vw, vh, dry_run=True)
+            else:
+                print(f"[dry-run] Apply Mutter: {pm.connector} {pw}x{ph} primary (0,0) + {vout} {vw}x{vh} secondary ({pw},0)")
+        else:
+            print(f"[dry-run] Apply Mutter: {vout} {vw}x{vh} solo primary (0,0)")
+            migrate_windows(env, 0, 0, vw, vh, dry_run=True)
+        return
+
+    serial, monitors = get_mutter_state(env)
+    phys = [m for m in monitors if m.connector != vout]
+    if phys:
+        pm = phys[0]
+        p_mode_id, pw, ph = pick_physical_mode(pm)
+        if make_virtual_primary:
+            entries = [
+                (0, 0, 1.0, True, vout, v_mode_id),
+                (vw, 0, 1.0, False, pm.connector, p_mode_id),
+            ]
+        else:
+            entries = [
+                (0, 0, 1.0, True, pm.connector, p_mode_id),
+                (pw, 0, 1.0, False, vout, v_mode_id),
+            ]
+    else:
+        entries = [(0, 0, 1.0, True, vout, v_mode_id)]
+
+    apply_mutter_config(env, serial, entries)
+    time.sleep(0.35)
+
+    if make_virtual_primary:
+        moved = migrate_windows(env, 0, 0, vw, vh)
+        if phys:
+            print(f"Virtual screen ON: {vout} {vw}x{vh}@100% (PRIMARY), {phys[0].connector} as secondary. Migrated {moved} window(s).")
+        else:
+            print(f"Virtual screen ON (headless): {vout} {vw}x{vh}@100% (PRIMARY). Adjusted {moved} window(s).")
+    else:
+        print(f"Virtual screen ON (secondary): {vout} {vw}x{vh}@100% right of PRIMARY {phys[0].connector} ({pw}x{ph}@100%).")
+
+
+def cmd_off(env: dict, args: argparse.Namespace) -> None:
+    serial, monitors = get_mutter_state(env)
+    vout = resolve_virtual_output(monitors, args.output)
+    phys = [m for m in monitors if m.connector != vout]
+    if not phys and not args.force:
+        print("Refusing to turn off virtual screen: no physical monitor detected (pass --force to override).", file=sys.stderr)
+        sys.exit(1)
+
+    if not phys:
+        if not args.dry_run:
+            run_cmd(["xrandr", "--output", vout, "--off"], env, check=False)
+        if vout == "HDMI-1":
+            set_drm_status(args.connector, "detect", dry_run=args.dry_run)
+        print(f"Forced virtual screen OFF: {vout}")
+        return
+
+    pm = phys[0]
+    p_mode_id, pw, ph = pick_physical_mode(pm)
+
+    if args.dry_run:
+        print(f"[dry-run] Apply Mutter: {pm.connector} {pw}x{ph} solo primary (0,0), disable {vout}")
+        migrate_windows(env, 0, 0, pw, ph, dry_run=True)
+        if args.reset_drm and vout == "HDMI-1":
+            set_drm_status(args.connector, "detect", dry_run=True)
+        return
+
+    # Switch Mutter to physical monitor solo primary at (0, 0) so virtual output is deactivated cleanly.
+    apply_mutter_config(env, serial, [(0, 0, 1.0, True, pm.connector, p_mode_id)])
+    time.sleep(0.35)
+
+    # Fit/clamp/re-maximize all windows cleanly onto the physical monitor.
+    moved = migrate_windows(env, 0, 0, pw, ph)
+
+    if args.reset_drm and vout == "HDMI-1" and read_drm_status(args.connector) == "connected":
+        set_drm_status(args.connector, "detect")
+
+    print(f"Virtual screen OFF. Primary restored to {pm.connector} ({pw}x{ph}@100%). Adjusted {moved} window(s).")
+
+
+def cmd_solo(env: dict, args: argparse.Namespace) -> None:
+    _, monitors = get_mutter_state(env)
+    vout = resolve_virtual_output(monitors, args.output)
+    if args.res:
+        vw, vh, vr = parse_res(args.res)
+    else:
+        vw, vh, vr = HEADLESS_RES_DEFAULT
+
+    if args.scale is not None:
+        scale = float(args.scale)
+    else:
+        scale = 1.0
+
+    if vout == "HDMI-1" and read_drm_status(args.connector) != "connected":
+        set_drm_status(args.connector, "on", dry_run=args.dry_run)
+        if not args.dry_run:
+            for _ in range(15):
+                _, monitors = get_mutter_state(env)
+                if any(m.connector == vout for m in monitors):
+                    break
+                time.sleep(0.2)
+
+    v_mode_id = ensure_virtual_mode(env, vout, vw, vh, vr, dry_run=args.dry_run)
+    if args.dry_run:
+        print(f"[dry-run] Apply Mutter: {vout} {vw}x{vh}@{int(round(scale * 100))}% solo primary (0,0), disable other outputs")
+        migrate_windows(env, 0, 0, vw, vh, dry_run=True)
+        return
+
+    serial, _ = get_mutter_state(env)
+    apply_mutter_config(env, serial, [(0, 0, scale, True, vout, v_mode_id)])
+    time.sleep(0.35)
+    moved = migrate_windows(env, 0, 0, vw, vh)
+    print(f"Virtual screen SOLO: {vout} {vw}x{vh}@{int(round(scale * 100))}% (sole PRIMARY). Adjusted {moved} window(s).")
+
+
+PRESETS = {
+    "1": (1920, 1080, 60),
+    "1080": (1920, 1080, 60),
+    "2": (1920, 990, 60),
+    "990": (1920, 990, 60),
+    "3": (2560, 1486, 60),
+    "1486": (2560, 1486, 60),
+    "4": (2560, 1600, 60),
+    "1600": (2560, 1600, 60),
+}
+
+
+def cmd_set_mode(env: dict, args: argparse.Namespace, res_spec: str) -> None:
+    serial, monitors = get_mutter_state(env)
+    if not monitors:
+        raise RuntimeError("No monitors reported by Mutter")
+
+    if res_spec in PRESETS:
+        tw, th, tr = PRESETS[res_spec]
+    else:
+        tw, th, tr = parse_res(res_spec)
+
+    # Pick the target monitor: explicit --output, else primary, else first connected.
+    target = None
+    if args.output:
+        target = next((m for m in monitors if m.connector == args.output), None)
+    if not target:
+        target = next((m for m in monitors if m.primary), None) or monitors[0]
+
+    mode_id = None
+    for mid, mw, mh, _, _, _ in target.modes:
+        if mw == tw and mh == th:
+            mode_id = mid
+            break
+    if not mode_id:
+        mode_id = ensure_virtual_mode(env, target.connector, tw, th, tr, dry_run=args.dry_run)
+
+    scale = float(args.scale) if args.scale is not None else 1.0
+    if args.dry_run:
+        print(f"[dry-run] Apply Mutter: {target.connector} {tw}x{th}@{int(round(scale * 100))}% solo primary (0,0)")
+        migrate_windows(env, 0, 0, tw, th, dry_run=True)
+        return
+
+    serial, _ = get_mutter_state(env)
+    apply_mutter_config(env, serial, [(0, 0, scale, True, target.connector, mode_id)])
+    time.sleep(0.3)
+    moved = migrate_windows(env, 0, 0, tw, th)
+    print(f"Display set: {target.connector} {tw}x{th}@{int(round(scale * 100))}% (PRIMARY). Adjusted {moved} window(s).")
+
+
+def cmd_toggle(env: dict, args: argparse.Namespace) -> None:
+    _, monitors = get_mutter_state(env)
+    vout = resolve_virtual_output(monitors, args.output)
+    vmon = next((m for m in monitors if m.connector == vout), None)
+    if vmon and vmon.active:
+        cmd_off(env, args)
+    else:
+        cmd_on(env, args)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="vscreen",
+        description="Toggle X11 software virtual display (HDMI-1) and migrate windows cleanly.",
+    )
+    parser.add_argument(
+        "action",
+        help="Preset (1=1920x1080, 2=1920x990, 3=2560x1486, 4=2560x1600), WxH, or command (status/on/off/solo/toggle)",
+    )
+    parser.add_argument(
+        "res",
+        nargs="?",
+        default=None,
+        help="Optional resolution override for 'on' (e.g. 2560x1600 or 1920x990)",
+    )
+    parser.add_argument("--connector", default=VIRTUAL_DRM_DEFAULT, help=f"DRM sysfs connector (default: {VIRTUAL_DRM_DEFAULT})")
+    parser.add_argument("--output", default=None, help="Virtual output name (auto-detects DP-0 or HDMI-1)")
+    parser.add_argument("--primary", action="store_true", help="On 'on', make virtual screen primary and migrate all windows to it")
+    parser.add_argument("--scale", type=float, choices=[1.0, 2.0], default=None, help="Integer HiDPI scale for 'solo' (1 or 2; default: 1)")
+    parser.add_argument("--force", action="store_true", help="Allow turning off virtual screen even with no physical monitor")
+    parser.add_argument("--reset-drm", action="store_true", help="On 'off', also reset DRM sysfs status to 'detect' (requires sudo)")
+    parser.add_argument("--dry-run", action="store_true", help="Preview actions without changing displays or windows")
+
+    args = parser.parse_args()
+    env = detect_env()
+
+    if args.action == "status":
+        cmd_status(env, args)
+    elif args.action == "on":
+        cmd_on(env, args, force_headless_res=False)
+    elif args.action == "headless":
+        cmd_on(env, args, force_headless_res=True)
+    elif args.action == "off":
+        cmd_off(env, args)
+    elif args.action == "solo":
+        cmd_solo(env, args)
+    elif args.action == "toggle":
+        cmd_toggle(env, args)
+    elif args.action in PRESETS or re.match(r"^\d+x\d+(?:@\d+)?$", args.action):
+        cmd_set_mode(env, args, args.action)
+    else:
+        parser.error(f"Unknown action or resolution: {args.action}")
+
+
+if __name__ == "__main__":
+    main()

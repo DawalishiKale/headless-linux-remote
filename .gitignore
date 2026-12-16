@@ -1,0 +1,22 @@
+# Local environment and secrets
+.env
+*.local
+*.key
+*.pub
+
+# Logs and backups
+*.log
+*.bak
+*.swp
+*~
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+
+# Docker runtime data
+docker/rustdesk-server/data/
+
+# Python cache
+__pycache__/
+*.py[cod]
