@@ -1,17 +1,16 @@
 #!/usr/bin/python3
 """
-vscreen - Manage X11 software virtual display + automatic window migration on GNOME/Mutter.
+vscreen - Manage X11 display presets, software virtual display, and window migration on GNOME/Mutter.
 
-Default behavior:
-  - Physical monitor connected + `vscreen on`:
-      Enable virtual display (HDMI-1) at 2560x1600@60 (100% scale, primary),
-      keep physical monitor as secondary, and move/fit all open windows onto HDMI-1.
-  - Headless (no physical monitor) + `vscreen on` (or `vscreen headless`):
-      Enable virtual display (HDMI-1) solo at 1920x990@60 (100% scale, primary),
-      and fit all open windows inside 1920x990.
-  - `vscreen off`:
-      Disable virtual display, promote physical monitor to sole primary (1920x1080, 100%),
-      and move/resize/re-maximize all open windows cleanly onto the physical monitor.
+Common commands:
+  - `vscreen 1` / `2` / `3` / `4` (or `WxH`):
+      Switch primary monitor to preset 1920x1080 / 1920x990 / 2560x1486 / 2560x1600
+      and fit/re-maximize all open windows cleanly inside the new geometry.
+  - `vscreen status`:
+      Show active monitors, resolutions, scale, and visible normal windows.
+  - `vscreen on` / `off` / `solo` / `toggle`:
+      Manage an optional secondary software virtual display (DP-0 or HDMI-1)
+      and migrate windows between displays.
 """
 
 import argparse
@@ -676,7 +675,7 @@ def cmd_toggle(env: dict, args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="vscreen",
-        description="Toggle X11 software virtual display (HDMI-1) and migrate windows cleanly.",
+        description="Switch GNOME X11 display presets or toggle a software virtual display with window migration.",
     )
     parser.add_argument(
         "action",
