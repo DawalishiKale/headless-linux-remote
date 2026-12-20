@@ -111,4 +111,12 @@ vscreen status
   sudo mv /etc/X11/xorg.conf.d/20-nvidia-edid.conf /etc/X11/20-nvidia-edid.conf.bak
   sudo systemctl restart sddm   # GNOME 环境替换为 gdm3
   ```
-- **Turing 架构独显稳定性提示**：RTX 20 系列 / Quadro RTX x000 建议安装闭源专有版驱动（避免 `-open` 的强制 GSP 固件），并在内核参数配置 `pcie_aspm=off` 与 `NVreg_EnableGpuFirmware=0`，防止无头待机唤醒时触发 `Xid 79` 掉卡。
+- **Turing 架构独显无头稳定性配置（防 `Xid 79` 掉卡）**：
+  - 双显卡（核显 + 独显）台式工作站易被驱动默认开启笔记本专用的 **RTD3 动态断电（`DynamicPowerManagement=3`）**，当退出 RustDesk 显存跌破 200 MiB 时显卡进入深度休眠，后续被 RustDesk 每小时 `check-hwcodec-config` 唤醒时易在 `nvidia-open`（GSP）下触发 `Xid 79` 掉卡。
+  - RTX 20 系列 / Quadro RTX x000 建议安装**闭源专有版驱动**（避免 `-open`），并运行仓库内置的一键稳定脚本：
+    ```bash
+    ./scripts/nvidia-workstation-fix.sh --status
+    sudo ./scripts/nvidia-workstation-fix.sh --apply --dry-run
+    sudo ./scripts/nvidia-workstation-fix.sh --apply
+    ```
+    脚本会自动关闭 RTD3（`NVreg_DynamicPowerManagement=0x00`）与 GSP（`NVreg_EnableGpuFirmware=0`）、黑名单 Turing VirtualLink 超时模块（`i2c_nvidia_gpu`/`ucsi_ccg`）、启用 `nvidia-persistenced --persistence-mode` 并向 GRUB 追加 `pcie_aspm=off`。

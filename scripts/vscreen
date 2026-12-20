@@ -40,7 +40,7 @@ _MUTTER_AVAILABLE: Optional[bool] = None
 
 
 VIRTUAL_DRM_DEFAULT = "card1-HDMI-A-1"
-VIRTUAL_OUT_CANDIDATES = ("DP-0", "HDMI-1")
+VIRTUAL_OUT_CANDIDATES = ("DP-0", "DP-1-0", "DP-1-3", "HDMI-1", "HDMI-1-0")
 DUAL_RES_DEFAULT = (1920, 990, 60)
 HEADLESS_RES_DEFAULT = (1920, 990, 60)
 
@@ -71,6 +71,74 @@ class WindowInfo:
     title: str
 
 
+def _discover_x11_session_env(uid: int) -> Tuple[Optional[str], Optional[str]]:
+    """Inspect current user's desktop session processes for DISPLAY & XAUTHORITY."""
+    target_comms = ("plasmashell", "kwin_x11", "gnome-shell", "xfce4-session", "x-session-manager")
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            try:
+                st = entry.stat()
+                if st.st_uid != uid:
+                    continue
+                with open(os.path.join(entry.path, "comm"), "r", encoding="utf-8", errors="ignore") as f:
+                    comm = f.read().strip()
+                if comm not in target_comms:
+                    continue
+                with open(os.path.join(entry.path, "environ"), "rb") as f:
+                    raw = f.read()
+                dpy = None
+                xauth = None
+                for item in raw.split(b"\0"):
+                    if item.startswith(b"DISPLAY="):
+                        dpy = item.split(b"=", 1)[1].decode("utf-8", errors="ignore")
+                    elif item.startswith(b"XAUTHORITY="):
+                        xauth = item.split(b"=", 1)[1].decode("utf-8", errors="ignore")
+                if dpy or xauth:
+                    return dpy, xauth
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return None, None
+
+
+def _discover_xauthority_file(uid: int) -> Optional[str]:
+    """Fallback scan for user-owned SDDM/X11 auth cookie files."""
+    candidates: List[Tuple[float, str]] = []
+    home_xauth = os.path.expanduser("~/.Xauthority")
+    if os.path.isfile(home_xauth):
+        try:
+            candidates.append((os.path.getmtime(home_xauth), home_xauth))
+        except OSError:
+            pass
+    try:
+        for entry in os.scandir("/tmp"):
+            if not entry.name.startswith("xauth_"):
+                continue
+            try:
+                st = entry.stat()
+                if st.st_uid == uid and os.path.isfile(entry.path):
+                    candidates.append((st.st_mtime, entry.path))
+            except OSError:
+                continue
+    except OSError:
+        pass
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+    return None
+
+
+def _is_on_linux_tty() -> bool:
+    try:
+        tty_name = os.ttyname(0)
+        return bool(re.match(r"^/dev/tty\d+$", tty_name))
+    except OSError:
+        return False
+
+
 def detect_env() -> dict:
     env = os.environ.copy()
     uid = os.getuid()
@@ -79,15 +147,30 @@ def detect_env() -> dict:
         if os.path.exists(bus):
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
 
+    proc_dpy, proc_xauth = (None, None)
+    if not env.get("DISPLAY") or not env.get("XAUTHORITY"):
+        proc_dpy, proc_xauth = _discover_x11_session_env(uid)
+
+    if not env.get("XAUTHORITY"):
+        xauth = proc_xauth or _discover_xauthority_file(uid)
+        if xauth and os.path.exists(xauth):
+            env["XAUTHORITY"] = xauth
+
     if not env.get("DISPLAY"):
+        cand_list = []
+        if proc_dpy:
+            cand_list.append(proc_dpy)
         for cand in (":1", ":0"):
+            if cand not in cand_list:
+                cand_list.append(cand)
+        for cand in cand_list:
             test_env = env.copy()
             test_env["DISPLAY"] = cand
             if subprocess.run(["xrandr", "--current"], env=test_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
                 env["DISPLAY"] = cand
                 break
         else:
-            env["DISPLAY"] = ":0"
+            env["DISPLAY"] = proc_dpy or ":0"
     return env
 
 
@@ -163,7 +246,23 @@ def _detect_x11_scale(env: dict) -> float:
 
 
 def get_xrandr_state(env: dict) -> Tuple[int, List[MonitorInfo]]:
-    out = run_cmd(["xrandr", "--current"], env).stdout
+    res = run_cmd(["xrandr", "--current"], env, check=False)
+    if res.returncode != 0:
+        err_msg = (res.stderr or res.stdout or "").strip()
+        hints = [
+            f"xrandr --current failed on DISPLAY={env.get('DISPLAY', '')} (XAUTHORITY={env.get('XAUTHORITY', '<unset>')})."
+        ]
+        if err_msg:
+            hints.append(f"xrandr stderr: {err_msg}")
+        if _is_on_linux_tty():
+            hints.append(
+                "Detected a Linux text TTY (e.g. tty3): if you have not logged into the desktop yet, "
+                "SDDM/GDM owns :0 and blocks normal users; even after login, switching away from the active "
+                "Xorg VT revokes DRM master and causes xrandr mode changes to fail. Switch back to the X11 VT "
+                "or run vscreen inside the desktop session (or over SSH while the X11 VT is active)."
+            )
+        raise RuntimeError("\n".join(hints))
+    out = res.stdout
     scale = _detect_x11_scale(env)
     monitors: List[MonitorInfo] = []
     cur_mon: Optional[MonitorInfo] = None
@@ -323,21 +422,32 @@ def apply_x11_scale(env: dict, connector: str, scale: float, dry_run: bool = Fal
     return True
 
 
-def apply_xrandr_config(env: dict, entries: List[Tuple[int, int, float, bool, str, str]]) -> None:
+def apply_xrandr_config(
+    env: dict,
+    entries: List[Tuple[int, int, float, bool, str, str]],
+    disable_others: bool = True,
+) -> None:
     """entries: list of (x, y, scale, primary, connector, mode_id)"""
     _, current = get_xrandr_state(env)
     keep = {conn for _, _, _, _, conn, _ in entries}
     cmd = ["xrandr"]
-    for mon in current:
-        if mon.connector not in keep:
-            cmd.extend(["--output", mon.connector, "--off"])
+    if disable_others:
+        for mon in current:
+            if mon.connector not in keep:
+                cmd.extend(["--output", mon.connector, "--off"])
     primary_scale: Optional[Tuple[str, float]] = None
     for x, y, scale, primary, conn, mode_id in entries:
         cmd.extend(["--output", conn, "--mode", mode_id, "--pos", f"{int(x)}x{int(y)}"])
         if primary:
             cmd.append("--primary")
             primary_scale = (conn, float(scale))
-    run_cmd(cmd, env)
+    res = run_cmd(cmd, env, check=False)
+    if res.returncode != 0:
+        err_msg = (res.stderr or res.stdout or "").strip()
+        hint = ""
+        if _is_on_linux_tty():
+            hint = " (You are on a text TTY; Xorg does not hold DRM master while another VT is active.)"
+        raise RuntimeError(f"xrandr apply failed: {err_msg}{hint}")
     if primary_scale is not None:
         apply_x11_scale(env, primary_scale[0], primary_scale[1], dry_run=False)
 
@@ -373,10 +483,15 @@ def get_mutter_state(env: dict) -> Tuple[int, List[MonitorInfo]]:
     return int(serial), monitors
 
 
-def apply_mutter_config(env: dict, serial: int, entries: List[Tuple[int, int, float, bool, str, str]]) -> None:
+def apply_mutter_config(
+    env: dict,
+    serial: int,
+    entries: List[Tuple[int, int, float, bool, str, str]],
+    disable_others: bool = True,
+) -> None:
     """entries: list of (x, y, scale, primary, connector, mode_id)"""
     if not use_mutter_backend(env):
-        apply_xrandr_config(env, entries)
+        apply_xrandr_config(env, entries, disable_others=disable_others)
         return
     proxy = _mutter_proxy(env)
     logical_list = [
@@ -457,9 +572,11 @@ def ensure_virtual_mode(env: dict, output: str, width: int, height: int, rate: i
     cur = run_cmd(["xrandr", "--current"], env).stdout
     if f"  {mode_name} " not in cur:
         run_cmd(["xrandr", "--newmode", mode_name, *mode_params], env, check=False)
-    run_cmd(["xrandr", "--addmode", output, mode_name], env, check=False)
+    add_res = run_cmd(["xrandr", "--addmode", output, mode_name], env, check=False)
+    add_err = (add_res.stderr or "").strip()
 
-    # Wait briefly for Mutter to pick up the newly added mode on `output`.
+    backend_name = "Mutter" if use_mutter_backend(env) else "XRandR"
+    # Wait briefly for the display backend to pick up the newly added mode on `output`.
     for _ in range(15):
         _, monitors = get_mutter_state(env)
         vmon = next((mon for mon in monitors if mon.connector == output), None)
@@ -468,7 +585,8 @@ def ensure_virtual_mode(env: dict, output: str, width: int, height: int, rate: i
                 if mw == width and mh == height:
                     return mid
         time.sleep(0.2)
-    raise RuntimeError(f"Mode {width}x{height} did not appear on {output} in Mutter")
+    extra = f" (xrandr --addmode stderr: {add_err})" if add_err else ""
+    raise RuntimeError(f"Mode {width}x{height} did not appear on {output} in {backend_name}{extra}")
 
 
 def pick_physical_mode(mon: MonitorInfo) -> Tuple[str, int, int]:
@@ -903,18 +1021,38 @@ def cmd_set_mode(env: dict, args: argparse.Namespace, res_spec: str) -> None:
 
     scale = float(args.scale) if args.scale is not None else default_scale_for_mode(env, tw)
     backend_name = "Mutter" if use_mutter_backend(env) else "XRandR"
+
+    # Preserve other currently active displays unless --solo is explicitly requested.
+    extra_entries: List[Tuple[int, int, float, bool, str, str]] = []
+    next_x = tw
+    if not args.solo:
+        for mon in monitors:
+            if mon.connector == target.connector or not mon.active:
+                continue
+            cur_mode = next(((mid, mw, mh) for mid, mw, mh, _, is_cur, _ in mon.modes if is_cur), None)
+            if cur_mode:
+                omid, omw, _ = cur_mode
+                extra_entries.append((next_x, 0, mon.scale or 1.0, False, mon.connector, omid))
+                next_x += omw
+
+    entries: List[Tuple[int, int, float, bool, str, str]] = [(0, 0, scale, True, target.connector, mode_id)] + extra_entries
+    mode_desc = "solo primary" if args.solo or not extra_entries else f"primary (+ {len(extra_entries)} preserved)"
+
     if args.dry_run:
-        print(f"[dry-run] Apply {backend_name}: {target.connector} {tw}x{th}@{int(round(scale * 100))}% solo primary (0,0)")
+        print(f"[dry-run] Apply {backend_name}: {target.connector} {tw}x{th}@{int(round(scale * 100))}% {mode_desc} (0,0)")
+        for ex, ey, esc, _, econn, emid in extra_entries:
+            print(f"[dry-run]   Keep active secondary: {econn} mode={emid} pos=({ex},{ey}) scale={esc:g}")
         if not use_mutter_backend(env):
             apply_x11_scale(env, target.connector, scale, dry_run=True)
         migrate_windows(env, 0, 0, tw, th, dry_run=True)
         return
 
     serial, _ = get_mutter_state(env)
-    apply_mutter_config(env, serial, [(0, 0, scale, True, target.connector, mode_id)])
+    apply_mutter_config(env, serial, entries, disable_others=bool(args.solo))
     time.sleep(0.3)
     moved = migrate_windows(env, 0, 0, tw, th)
-    print(f"Display set: {target.connector} {tw}x{th}@{int(round(scale * 100))}% (PRIMARY). Adjusted {moved} window(s).")
+    kept_note = f", kept {len(extra_entries)} secondary display(s)" if extra_entries else ""
+    print(f"Display set: {target.connector} {tw}x{th}@{int(round(scale * 100))}% (PRIMARY{kept_note}). Adjusted {moved} window(s).")
 
 
 def cmd_toggle(env: dict, args: argparse.Namespace) -> None:
@@ -947,6 +1085,7 @@ def main() -> None:
     parser.add_argument("--output", default=None, help="Virtual output name (auto-detects DP-0 or HDMI-1)")
     parser.add_argument("--primary", action="store_true", help="On 'on', make virtual screen primary and migrate all windows to it")
     parser.add_argument("--scale", type=float, default=None, help="Override display scale (e.g. 1.0, 1.5, 2.0; on KDE/XRandR defaults to 1.5 for >=2560w and 1.0 for 1920w)")
+    parser.add_argument("--solo", action="store_true", help="When switching presets (1-4 / WxH), disable all other active displays instead of preserving them")
     parser.add_argument("--force", action="store_true", help="Allow turning off virtual screen even with no physical monitor")
     parser.add_argument("--reset-drm", action="store_true", help="On 'off', also reset DRM sysfs status to 'detect' (requires sudo)")
     parser.add_argument("--dry-run", action="store_true", help="Preview actions without changing displays or windows")

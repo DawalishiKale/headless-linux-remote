@@ -2,7 +2,7 @@
 
 **事件日期**：2026-12-19 至 2026-12-20（北京时间 UTC+8）  
 **测试环境**：Dell Precision 3640 Tower（Intel UHD 630 核显 + NVIDIA Quadro RTX 5000 Turing 架构）、Ubuntu 24.04.5 LTS、Linux `7.0.0-38-generic`、SDDM + KDE Plasma（X11）、`nvidia-driver-595-open`（`595.99.02`）、RustDesk（`KomeijiReimu/rustdesk`）  
-**关联 Issue**：[#1](https://github.com/DawalishiKale/headless-linux-remote/issues/1)、[#2](https://github.com/DawalishiKale/headless-linux-remote/issues/2)、[#3](https://github.com/DawalishiKale/headless-linux-remote/issues/3)、[#4](https://github.com/DawalishiKale/headless-linux-remote/issues/4)
+**关联 Issue**：本仓库 [#1](https://github.com/DawalishiKale/headless-linux-remote/issues/1)、[#2](https://github.com/DawalishiKale/headless-linux-remote/issues/2)、[#3](https://github.com/DawalishiKale/headless-linux-remote/issues/3)、[#4](https://github.com/DawalishiKale/headless-linux-remote/issues/4)；上游 RustDesk Fork [KomeijiReimu/rustdesk#1](https://github.com/KomeijiReimu/rustdesk/issues/1)、[#2](https://github.com/KomeijiReimu/rustdesk/issues/2)、[#3](https://github.com/KomeijiReimu/rustdesk/issues/3)
 
 ---
 
@@ -34,21 +34,25 @@ NVRM: GPU0 rpcRmApiFree_GSP: GspRmFree failed: hClient=0xc1d00011; hObject=0x000
 ```
 
 **根因**：
-- **驱动与架构层**：Quadro RTX 5000 属于 Turing（TU104）架构，而系统安装了开源内核模块 `nvidia-driver-595-open`（强制依赖 GSP 固件运行）。Turing 显卡在 GSP 模式下对电源状态切换（`P8 ↔ P2`）与 PCIe ASPM 节能较敏感。
+- **驱动与电源管理层（核心根因）**：
+  - **RTD3 动态断电误启用**：核显 + 独显双显卡台式机被驱动默认开启了笔记本专用的 **`DynamicPowerManagement: 3`**（`DynamicPowerManagementVideoMemoryThreshold: 200 MiB`，PCIe `power/control=auto`，空载降速至 `2.5 GT/s` Gen1）。远控期间 RustDesk 占用显存超过 200 MiB 使 GPU 保持唤醒；**退出远控释放显存跌破 200 MiB 后，驱动即试图把 RTX 5000 断电放进低功耗休眠**。
+  - **Turing + `nvidia-open` 强制 GSP**：Quadro RTX 5000（Turing TU104）运行开源内核模块 `nvidia-driver-595-open`（`EnableGpuFirmware: 18`），从 RTD3/P8 休眠态被强行唤醒时极易触发 GSP 固件失联。
+  - **持久化模式未生效与子设备干扰**：Ubuntu 默认的 `nvidia-persistenced.service` 传入了 `--no-persistence-mode`（`Persistence-M: Off`），加剧了状态反复重置；同时 Turing 显卡自带的 VirtualLink USB-C 控制器（`01:00.3`，`i2c_nvidia_gpu` / `ucsi_ccg`）反复报 I2C `-ETIMEDOUT`。
 - **RustDesk 退出后立即重启 + 每小时自启触发链（`src/platform/linux.rs`）**：
   - RustDesk Linux 后台服务（`rustdesk --service`）内置了 `last_restart.elapsed().as_secs() > 3600` 的定时清理机制：空载时每 **60 分钟 + 1 秒**自动杀掉并通过 `sudo -u <user>` 重拉 `rustdesk --server`；若某次远程会话持续超过 1 小时，**一旦用户断开/退出远控，0.8 秒内会立刻触发积压的重启**。
-  - 每次重启都会运行 `check-hwcodec-config`，在 GPU 上依次创建并销毁 **`h264_nvenc`、`hevc_nvenc`、`h264 CUDA`、`hevc CUDA`** 4 个硬件编解码上下文。本次正是用户退出会话（`22:35:56`）→ 0.8 秒后重启探测（`22:35:57`）→ 整 1 小时后空载再次唤醒 `P8` 态 GPU 探测（`23:35:58`）→ 41 秒后 GSP 固件挂死触发 `Xid 79`。
-  - 此外，在开源自建 `hbbs`/`hbbr`（无 Pro 版 `:21114` HTTP API）下，客户端仍每 ~2 分钟向 `:21114/api/sysinfo` 与 `/api/heartbeat` 发起 POST 并触发 18 秒超时的 `:21116` TCP Proxy 回退；重启 `sddm` 时还存在 `pkill` 权限不足导致旧会话 `rustdesk` 残留的问题。
+  - 每次重启都会运行 `check-hwcodec-config`，在 GPU 上依次创建并销毁 **`h264_nvenc`、`hevc_nvenc`、`h264 CUDA`、`hevc CUDA`** 4 个硬件编解码上下文。本次正是用户退出会话（`22:35:56`）→ 0.8 秒后重启探测（`22:35:57`）→ 显存跌破 200 MiB 进入 RTD3 休眠 → 整 1 小时后空载再次唤醒探测（`23:35:58`）→ 41 秒后 GSP 固件挂死触发 `Xid 79`。
+  - 伴随发现的 RustDesk 侧问题（已分别提交 [KomeijiReimu/rustdesk#1](https://github.com/KomeijiReimu/rustdesk/issues/1)–[#3](https://github.com/KomeijiReimu/rustdesk/issues/3)）：开源自建 `hbbs`/`hbbr` 下每 ~2 分钟向 `:21114/api/*` 发 POST 并触发 18s `:21116` TCP Proxy 超时刷屏；开启 Clash TUN 时 `local-ip-addr` 被写入 `198.18.0.0`；重启 `sddm` 时旧会话进程 `pkill` 权限不足残留。
 - **叠加与失联放大**：此前主机经历过近 20 小时满载烤卡（227W / 83°C），且备用带外 FRP SSH 通道因远端 `EOF` 不可用，一次 `Xid 79` 即造成远程彻底失联。
 
 **解决与预防**：
-- Turing 架构显卡切换回**闭源专有版驱动**（Ubuntu 下安装 `nvidia-driver-595`，Arch 下使用 `nvidia-dkms` / `nvidia-lts`，避免 `-open` 版本）；
-- 禁用 GSP 固件并关闭 PCIe ASPM 节能：
+- 直接运行本仓库新增的稳定性配置脚本 `scripts/nvidia-workstation-fix.sh`（支持 `--status` / `--dry-run` / `--apply` / `--revert`，同时兼容 Ubuntu 与 Arch Linux）：
   ```bash
-  echo 'options nvidia NVreg_EnableGpuFirmware=0' | sudo tee /etc/modprobe.d/nvidia-no-gsp.conf
-  # 在 /etc/default/grub 的 GRUB_CMDLINE_LINUX_DEFAULT 中追加 pcie_aspm=off 后执行 update-grub
+  ./scripts/nvidia-workstation-fix.sh --status
+  sudo ./scripts/nvidia-workstation-fix.sh --apply --dry-run
+  sudo ./scripts/nvidia-workstation-fix.sh --apply
   ```
-- 物理检修：关机断电后重新插紧显卡 PCIe 金手指与 8-pin 供电线。
+- 该脚本会自动写入 `/etc/modprobe.d/nvidia-workstation-stable.conf`（`NVreg_EnableGpuFirmware=0`、`NVreg_DynamicPowerManagement=0x00`、黑名单 `i2c_nvidia_gpu` 与 `ucsi_ccg`），为 `nvidia-persistenced.service` 启用 `--persistence-mode` drop-in，并在 `/etc/default/grub` 中幂等追加 `pcie_aspm=off`。
+- Turing 架构显卡同时切换回**闭源专有版驱动**（Ubuntu 执行 `sudo apt install -y nvidia-driver-595`；Arch 执行 `sudo pacman -S nvidia-dkms` 或 `nvidia-lts`）后重启；物理检修时顺手重插显卡金手指与 8-pin 供电线。
 
 ---
 
@@ -120,6 +124,7 @@ EndSection
 ## 三、下一阶段整改清单
 
 - [ ] **硬件层**：更换主板 CR2032 电池；重插显卡与 8-pin 供电线；采购并改用 **DP 硬件显卡欺骗器**替代 `ConnectedMonitor` 软件配置。
-- [ ] **驱动层**：切换至闭源 NVIDIA 驱动并禁用 GSP（`NVreg_EnableGpuFirmware=0`）与 `pcie_aspm=off`。
-- [ ] **工具层（`scripts/vscreen`）**：补齐 `XAUTHORITY` 自动探测与非活动 VT 提示、兼容 PRIME `DP-1-*` 命名、修复多屏下误 `--off` 副屏问题及修正报错文案（见 Issue #2）。
-- [ ] **安全与带外恢复**：为 `headless-ubuntu-setup.sh` 增加 SSH 仅密钥加固（见 Issue #4），并修复独立带外 FRP SSH 隧道确保图形栈崩溃时仍可远程软重启。
+- [x] **驱动加固脚本**：已新增 `scripts/nvidia-workstation-fix.sh`（关闭 RTD3 `NVreg_DynamicPowerManagement=0x00`、关闭 GSP `NVreg_EnableGpuFirmware=0`、屏蔽 `i2c_nvidia_gpu`/`ucsi_ccg`、启用 `nvidia-persistenced --persistence-mode` 与 `pcie_aspm=off`）；主机端执行 `--apply` 并切回闭源 `nvidia-driver-595` 后重启生效。
+- [x] **工具层（`scripts/vscreen`）**：已修复 Issue #2（补齐 `XAUTHORITY` 自动探测与 TTY 明确提示、兼容 PRIME `DP-1-*` 命名、默认保留副屏并新增 `--solo`、修正 `ensure_virtual_mode()` 报错文案并透出 stderr）。
+- [x] **SSH 安全基线（`scripts/headless-ubuntu-setup.sh`）**：已修复 Issue #4（新增 `--harden-ssh` 仅密钥认证加固与 `authorized_keys` 防锁死检查）。
+- [ ] **带外恢复与 RustDesk 配置**：修复远端 FRP SSH 隧道；在 Clash TUN 中绕过自建服务器与局域网段并清除 `RustDesk2.toml` 中的 `local-ip-addr = '198.18.0.0'`，重新轮换固定密码并关闭 `allow-remote-config-modification`。

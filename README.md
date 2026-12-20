@@ -7,7 +7,7 @@
 - **NVIDIA 单屏持久化无头与 4 档分辨率切换**（`scripts/generate-edid.py`、`scripts/vscreen`、`docs/nvidia-headless-edid.md`）：生成 128 字节 4 档 `CustomEDID`（`1920×1080`、`1920×990`、`2560×1486`、`2560×1600`），配合 Xorg `ConnectedMonitor` 在拔掉实体屏或无头开机时维持显示输出；`vscreen 1`~`4` 自动识别 GNOME（Mutter）与 KDE / 通用 X11（`xrandr`）后端，一键切换分辨率并重新适配所有可见窗口。
 - **KDE Plasma（X11）原生 150% 缩放迁移与适配**（`docs/kde-x11-150-scaling.md`）：解决 GNOME X11 缺少原生 150% 分数缩放（导致画面发糊或部分桌面软件比例错乱）的问题，提供远程环境下从 GDM3/GNOME 安全迁至 SDDM + KDE Plasma（X11）的完整步骤，涵盖 `Win+Shift+S` 截图对齐、Klipper 剪贴板图片持久化与安全精简避坑。
 - **核显 DRM 虚拟显示器**（`scripts/virtual-display.sh`、`scripts/vscreen`）：通过 Linux DRM/KMS 激活空闲显示接口并生成 GRUB 开机参数，适用于带空闲核显接口（如 `HDMI-A-1`）的 X11 主机。
-- **Ubuntu 无头主机基础配置**（`scripts/headless-ubuntu-setup.sh`）：启用 `ssh.service`、屏蔽系统自动休眠（`sleep/suspend/hibernate`），并将 GDM 登录界面固定为 X11（`WaylandEnable=false`）。
+- **Ubuntu 无头主机基础配置与 NVIDIA 稳定加固**（`scripts/headless-ubuntu-setup.sh`、`scripts/nvidia-workstation-fix.sh`）：启用并可选仅密钥加固 `ssh.service`（`--harden-ssh`）、屏蔽系统自动休眠、固定 GDM 为 X11；针对核显+独显台式工作站一键关闭 NVIDIA RTD3 动态断电与 Turing GSP 固件、启用 `nvidia-persistenced` 持久化模式与 `pcie_aspm=off`，防止无头待机唤醒触发 `Xid 79` 掉卡。
 - **RustDesk 自建中继与 LAN/WebRTC 局域网直连**（`docs/rustdesk-lan-webrtc.md`、`docs/rustdesk-selfhost.md`、`docker/rustdesk-server/`）：覆盖原生 `hbbs`/`hbbr` `1.1.16` + `rd-lan-policy`（`TCP 21121`）授权部署（同 ID 局域网自动切换点对点 WebRTC、跨公网自动走中继）、多网卡与 Docker 网桥 `MASQUERADE` 冲突修复、1:1 最大化视口与 `H265` 60 FPS 硬编调优，以及可选 Docker Compose 中继模板。
 - **WSL2 Mirrored 防火墙与双机 Clash TUN 互通**（`scripts/wsl-mirrored-ssh-firewall.ps1`、`docs/wsl2-clash-tun.md`）：放行 Windows Hyper-V 防火墙 SSH 入站端口，解决开启 Clash Verge Rev TUN 后的 MTU `1500` 超时问题。
 - **双网卡局域网分流**（`docs/dual-nic-lan-split.md`）：通过 NetworkManager 将远控专用 Wi-Fi 设为纯局域网通道，保持有线网卡作为唯一默认外网出口。
@@ -20,7 +20,8 @@
 │   ├── generate-edid.py              # 生成 128 字节 4 档 EDID 二进制（用于 NVIDIA CustomEDID）
 │   ├── vscreen                       # X11 4 档分辨率切换与窗口自动适配（支持 GNOME Mutter 与 KDE/xrandr）
 │   ├── virtual-display.sh            # 通用 X11 DRM 虚拟显示器热开关与 GRUB 参数生成
-│   ├── headless-ubuntu-setup.sh      # Ubuntu 无头配置（SSH / 防休眠 / GDM X11）
+│   ├── headless-ubuntu-setup.sh      # Ubuntu 无头配置（SSH 启用与仅密钥加固 / 防休眠 / GDM X11）
+│   ├── nvidia-workstation-fix.sh     # NVIDIA 台式工作站防 Xid 79 掉卡加固（关 RTD3/GSP/VirtualLink + 持久化模式 + pcie_aspm=off）
 │   └── wsl-mirrored-ssh-firewall.ps1 # Windows WSL2 mirrored 模式 Hyper-V 防火墙 SSH 放行
 ├── docker/
 │   └── rustdesk-server/
@@ -47,7 +48,15 @@
 sudo ./scripts/headless-ubuntu-setup.sh --all
 ```
 
-支持按需单独执行 `--enable-ssh`、`--mask-sleep`、`--unmask-sleep`、`--gdm-x11`。
+支持按需单独执行 `--enable-ssh`、`--harden-ssh`（写入仅密钥认证配置并检查 `authorized_keys`）、`--mask-sleep`、`--unmask-sleep`、`--gdm-x11`。
+
+若主机配备 NVIDIA 独显（尤其是 Turing 架构如 RTX 20 / Quadro RTX x000），建议同时检查并应用工作站稳定性配置以防止无头待机唤醒触发 `Xid 79` 掉卡：
+
+```bash
+./scripts/nvidia-workstation-fix.sh --status
+sudo ./scripts/nvidia-workstation-fix.sh --apply --dry-run
+sudo ./scripts/nvidia-workstation-fix.sh --apply
+```
 
 ### 2. 配置 NVIDIA 持久化无头显示与 4 档分辨率切换
 
