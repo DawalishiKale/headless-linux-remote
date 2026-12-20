@@ -12,8 +12,8 @@ Common commands:
   - `vscreen status`:
       Show active monitors, resolutions, scale, and visible normal windows.
   - `vscreen on` / `off` / `solo` / `toggle`:
-      Manage an optional secondary software virtual display (DP-0 or HDMI-1)
-      and migrate windows between displays.
+      Manage an optional secondary software virtual display (auto-detected DRM virtual output, e.g. HDMI-3 / HDMI-1 / DP-0)
+      and migrate windows between displays. Accepts preset numbers (1-4) or WxH.
 """
 
 import argparse
@@ -39,10 +39,21 @@ _BACKEND_OVERRIDE: Optional[str] = None
 _MUTTER_AVAILABLE: Optional[bool] = None
 
 
-VIRTUAL_DRM_DEFAULT = "card1-HDMI-A-1"
-VIRTUAL_OUT_CANDIDATES = ("DP-0", "DP-1-0", "DP-1-3", "HDMI-1", "HDMI-1-0")
+VIRTUAL_DRM_DEFAULT = "card1-HDMI-A-3"
+VIRTUAL_OUT_CANDIDATES = ("HDMI-3", "HDMI-2", "DP-0", "DP-1-0", "DP-1-3", "HDMI-1", "HDMI-1-0")
 DUAL_RES_DEFAULT = (1920, 990, 60)
 HEADLESS_RES_DEFAULT = (1920, 990, 60)
+
+PRESETS = {
+    "1": (1920, 1080, 60),
+    "1080": (1920, 1080, 60),
+    "2": (1920, 990, 60),
+    "990": (1920, 990, 60),
+    "3": (2560, 1486, 60),
+    "1486": (2560, 1486, 60),
+    "4": (2560, 1600, 60),
+    "1600": (2560, 1600, 60),
+}
 
 
 @dataclass
@@ -509,6 +520,87 @@ def drm_status_path(connector: str) -> str:
     return f"/sys/class/drm/{connector}/status"
 
 
+def _drm_to_xrandr_name(drm_connector: str) -> str:
+    name = re.sub(r"^card\d+-", "", drm_connector)
+    name = re.sub(r"^HDMI-A-", "HDMI-", name)
+    return name
+
+
+def _list_drm_connectors() -> List[str]:
+    drm_root = "/sys/class/drm"
+    if not os.path.isdir(drm_root):
+        return []
+    conns: List[str] = []
+    try:
+        for entry in sorted(os.listdir(drm_root)):
+            if re.match(r"^card\d+-.+", entry) and os.path.isfile(os.path.join(drm_root, entry, "status")):
+                conns.append(entry)
+    except OSError:
+        pass
+    return conns
+
+
+def _drm_edid_size(drm_connector: str) -> int:
+    edid_path = f"/sys/class/drm/{drm_connector}/edid"
+    try:
+        with open(edid_path, "rb") as f:
+            return len(f.read())
+    except OSError:
+        return 0
+
+
+def _xrandr_to_drm_connector(output: str) -> Optional[str]:
+    for drm_conn in _list_drm_connectors():
+        if _drm_to_xrandr_name(drm_conn) == output:
+            return drm_conn
+    return None
+
+
+def _is_physical_output(output: str) -> bool:
+    drm_conn = _xrandr_to_drm_connector(output)
+    if not drm_conn:
+        return False
+    return _drm_edid_size(drm_conn) > 0
+
+
+def detect_virtual_drm_connector() -> Optional[str]:
+    """Auto-detect the kernel-forced virtual DRM connector (cmdline video=...D or connected without EDID)."""
+    all_conns = _list_drm_connectors()
+    # 1. Explicit kernel cmdline forced output: video=HDMI-A-3:1920x1080@60D
+    try:
+        with open("/proc/cmdline", "r", encoding="utf-8", errors="ignore") as f:
+            cmdline = f.read()
+        for m in re.finditer(r"\bvideo=([A-Za-z0-9-]+):[^\s]*D\b", cmdline):
+            forced_name = m.group(1)
+            for drm_conn in all_conns:
+                if re.sub(r"^card\d+-", "", drm_conn) == forced_name:
+                    return drm_conn
+    except OSError:
+        pass
+
+    # 2. Currently connected DRM output with empty EDID (e.g. sysfs status=on without physical monitor).
+    for drm_conn in all_conns:
+        if read_drm_status(drm_conn) == "connected" and _drm_edid_size(drm_conn) == 0:
+            return drm_conn
+
+    # 3. Fallback to default virtual DRM connector if present, else first disconnected HDMI-A connector.
+    if VIRTUAL_DRM_DEFAULT in all_conns:
+        return VIRTUAL_DRM_DEFAULT
+    for drm_conn in all_conns:
+        if "-HDMI-A-" in drm_conn and read_drm_status(drm_conn) == "disconnected":
+            return drm_conn
+    return VIRTUAL_DRM_DEFAULT if os.path.exists(drm_status_path(VIRTUAL_DRM_DEFAULT)) else None
+
+
+def resolve_drm_connector(output: str, explicit_connector: Optional[str]) -> Optional[str]:
+    if explicit_connector:
+        return explicit_connector
+    mapped = _xrandr_to_drm_connector(output)
+    if mapped:
+        return mapped
+    return detect_virtual_drm_connector()
+
+
 def read_drm_status(connector: str) -> str:
     path = drm_status_path(connector)
     if not os.path.exists(path):
@@ -538,14 +630,29 @@ def set_drm_status(connector: str, value: str, dry_run: bool = False) -> None:
             raise RuntimeError(f"Failed to write '{value}' to {path}")
 
 
-def resolve_virtual_output(monitors: List[MonitorInfo], explicit_output: Optional[str]) -> str:
+def resolve_virtual_output(
+    monitors: List[MonitorInfo],
+    explicit_output: Optional[str],
+    explicit_connector: Optional[str] = None,
+) -> str:
     if explicit_output:
         return explicit_output
+    if explicit_connector:
+        return _drm_to_xrandr_name(explicit_connector)
+
+    detected_drm = detect_virtual_drm_connector()
+    if detected_drm:
+        return _drm_to_xrandr_name(detected_drm)
+
     conns = {m.connector for m in monitors}
+    # Prefer connected candidates without physical EDID first.
+    for cand in VIRTUAL_OUT_CANDIDATES:
+        if cand in conns and not _is_physical_output(cand):
+            return cand
     for cand in VIRTUAL_OUT_CANDIDATES:
         if cand in conns:
             return cand
-    return "HDMI-1"
+    return "HDMI-3"
 
 
 def ensure_virtual_mode(env: dict, output: str, width: int, height: int, rate: int, dry_run: bool = False) -> str:
@@ -797,18 +904,22 @@ def migrate_windows(env: dict, target_x: int, target_y: int, target_w: int, targ
 
 
 def parse_res(spec: str) -> Tuple[int, int, int]:
-    m = re.match(r"^(\d+)x(\d+)(?:@(\d+))?$", spec.strip())
+    key = spec.strip()
+    if key in PRESETS:
+        return PRESETS[key]
+    m = re.match(r"^(\d+)x(\d+)(?:@(\d+))?$", key)
     if not m:
-        raise ValueError(f"Invalid resolution '{spec}', expected WxH or WxH@R (e.g. 2560x1600)")
+        raise ValueError(f"Invalid resolution '{spec}', expected preset (1-4) or WxH[@R] (e.g. 2560x1600)")
     return int(m.group(1)), int(m.group(2)), int(m.group(3) or 60)
 
 
 def cmd_status(env: dict, args: argparse.Namespace) -> None:
     _, monitors = get_mutter_state(env)
-    vout = resolve_virtual_output(monitors, args.output)
-    if vout == "HDMI-1":
-        drm_st = read_drm_status(args.connector)
-        print(f"DRM {args.connector}: {drm_st}")
+    vout = resolve_virtual_output(monitors, args.output, args.connector)
+    drm_conn = resolve_drm_connector(vout, args.connector)
+    if drm_conn:
+        drm_st = read_drm_status(drm_conn)
+        print(f"DRM {drm_conn} ({vout}): {drm_st}")
     print("Monitors:")
     for mon in monitors:
         cur = next(((mw, mh, rate) for _, mw, mh, rate, is_cur, _ in mon.modes if is_cur), None)
@@ -831,7 +942,8 @@ def cmd_status(env: dict, args: argparse.Namespace) -> None:
 
 def cmd_on(env: dict, args: argparse.Namespace, force_headless_res: bool = False) -> None:
     _, monitors = get_mutter_state(env)
-    vout = resolve_virtual_output(monitors, args.output)
+    vout = resolve_virtual_output(monitors, args.output, args.connector)
+    drm_conn = resolve_drm_connector(vout, args.connector)
     phys = [m for m in monitors if m.connector != vout]
 
     if args.res:
@@ -841,8 +953,8 @@ def cmd_on(env: dict, args: argparse.Namespace, force_headless_res: bool = False
     else:
         vw, vh, vr = DUAL_RES_DEFAULT
 
-    if vout == "HDMI-1" and read_drm_status(args.connector) != "connected":
-        set_drm_status(args.connector, "on", dry_run=args.dry_run)
+    if drm_conn and not _is_physical_output(vout) and read_drm_status(drm_conn) != "connected":
+        set_drm_status(drm_conn, "on", dry_run=args.dry_run)
         if not args.dry_run:
             for _ in range(15):
                 _, monitors = get_mutter_state(env)
@@ -852,18 +964,20 @@ def cmd_on(env: dict, args: argparse.Namespace, force_headless_res: bool = False
 
     v_mode_id = ensure_virtual_mode(env, vout, vw, vh, vr, dry_run=args.dry_run)
     make_virtual_primary = args.primary or (not phys)
+    v_scale = float(args.scale) if args.scale is not None else default_scale_for_mode(env, vw)
+    backend_name = "Mutter" if use_mutter_backend(env) else "XRandR"
 
     if args.dry_run:
         if phys:
             pm = phys[0]
             _, pw, ph = pick_physical_mode(pm)
             if make_virtual_primary:
-                print(f"[dry-run] Apply Mutter: {vout} {vw}x{vh} primary (0,0) + {pm.connector} {pw}x{ph} ({vw},0)")
+                print(f"[dry-run] Apply {backend_name}: {vout} {vw}x{vh}@{int(round(v_scale * 100))}% primary (0,0) + {pm.connector} {pw}x{ph} ({vw},0)")
                 migrate_windows(env, 0, 0, vw, vh, dry_run=True)
             else:
-                print(f"[dry-run] Apply Mutter: {pm.connector} {pw}x{ph} primary (0,0) + {vout} {vw}x{vh} secondary ({pw},0)")
+                print(f"[dry-run] Apply {backend_name}: {pm.connector} {pw}x{ph} primary (0,0) + {vout} {vw}x{vh} secondary ({pw},0)")
         else:
-            print(f"[dry-run] Apply Mutter: {vout} {vw}x{vh} solo primary (0,0)")
+            print(f"[dry-run] Apply {backend_name}: {vout} {vw}x{vh}@{int(round(v_scale * 100))}% solo primary (0,0)")
             migrate_windows(env, 0, 0, vw, vh, dry_run=True)
         return
 
@@ -874,16 +988,16 @@ def cmd_on(env: dict, args: argparse.Namespace, force_headless_res: bool = False
         p_mode_id, pw, ph = pick_physical_mode(pm)
         if make_virtual_primary:
             entries = [
-                (0, 0, 1.0, True, vout, v_mode_id),
+                (0, 0, v_scale, True, vout, v_mode_id),
                 (vw, 0, 1.0, False, pm.connector, p_mode_id),
             ]
         else:
             entries = [
                 (0, 0, 1.0, True, pm.connector, p_mode_id),
-                (pw, 0, 1.0, False, vout, v_mode_id),
+                (pw, 0, v_scale, False, vout, v_mode_id),
             ]
     else:
-        entries = [(0, 0, 1.0, True, vout, v_mode_id)]
+        entries = [(0, 0, v_scale, True, vout, v_mode_id)]
 
     apply_mutter_config(env, serial, entries)
     time.sleep(0.35)
@@ -891,16 +1005,17 @@ def cmd_on(env: dict, args: argparse.Namespace, force_headless_res: bool = False
     if make_virtual_primary:
         moved = migrate_windows(env, 0, 0, vw, vh)
         if phys:
-            print(f"Virtual screen ON: {vout} {vw}x{vh}@100% (PRIMARY), {phys[0].connector} as secondary. Migrated {moved} window(s).")
+            print(f"Virtual screen ON: {vout} {vw}x{vh}@{int(round(v_scale * 100))}% (PRIMARY), {phys[0].connector} as secondary. Migrated {moved} window(s).")
         else:
-            print(f"Virtual screen ON (headless): {vout} {vw}x{vh}@100% (PRIMARY). Adjusted {moved} window(s).")
+            print(f"Virtual screen ON (headless): {vout} {vw}x{vh}@{int(round(v_scale * 100))}% (PRIMARY). Adjusted {moved} window(s).")
     else:
-        print(f"Virtual screen ON (secondary): {vout} {vw}x{vh}@100% right of PRIMARY {phys[0].connector} ({pw}x{ph}@100%).")
+        print(f"Virtual screen ON (secondary): {vout} {vw}x{vh} right of PRIMARY {phys[0].connector} ({pw}x{ph}@100%).")
 
 
 def cmd_off(env: dict, args: argparse.Namespace) -> None:
     serial, monitors = get_mutter_state(env)
-    vout = resolve_virtual_output(monitors, args.output)
+    vout = resolve_virtual_output(monitors, args.output, args.connector)
+    drm_conn = resolve_drm_connector(vout, args.connector)
     phys = [m for m in monitors if m.connector != vout]
     if not phys and not args.force:
         print("Refusing to turn off virtual screen: no physical monitor detected (pass --force to override).", file=sys.stderr)
@@ -909,37 +1024,39 @@ def cmd_off(env: dict, args: argparse.Namespace) -> None:
     if not phys:
         if not args.dry_run:
             run_cmd(["xrandr", "--output", vout, "--off"], env, check=False)
-        if vout == "HDMI-1":
-            set_drm_status(args.connector, "detect", dry_run=args.dry_run)
+        if drm_conn and not _is_physical_output(vout):
+            set_drm_status(drm_conn, "detect", dry_run=args.dry_run)
         print(f"Forced virtual screen OFF: {vout}")
         return
 
     pm = phys[0]
     p_mode_id, pw, ph = pick_physical_mode(pm)
+    backend_name = "Mutter" if use_mutter_backend(env) else "XRandR"
 
     if args.dry_run:
-        print(f"[dry-run] Apply Mutter: {pm.connector} {pw}x{ph} solo primary (0,0), disable {vout}")
+        print(f"[dry-run] Apply {backend_name}: {pm.connector} {pw}x{ph} solo primary (0,0), disable {vout}")
         migrate_windows(env, 0, 0, pw, ph, dry_run=True)
-        if args.reset_drm and vout == "HDMI-1":
-            set_drm_status(args.connector, "detect", dry_run=True)
+        if args.reset_drm and drm_conn and not _is_physical_output(vout):
+            set_drm_status(drm_conn, "detect", dry_run=True)
         return
 
-    # Switch Mutter to physical monitor solo primary at (0, 0) so virtual output is deactivated cleanly.
+    # Switch to physical monitor solo primary at (0, 0) so virtual output is deactivated cleanly.
     apply_mutter_config(env, serial, [(0, 0, 1.0, True, pm.connector, p_mode_id)])
     time.sleep(0.35)
 
     # Fit/clamp/re-maximize all windows cleanly onto the physical monitor.
     moved = migrate_windows(env, 0, 0, pw, ph)
 
-    if args.reset_drm and vout == "HDMI-1" and read_drm_status(args.connector) == "connected":
-        set_drm_status(args.connector, "detect")
+    if args.reset_drm and drm_conn and not _is_physical_output(vout) and read_drm_status(drm_conn) == "connected":
+        set_drm_status(drm_conn, "detect")
 
     print(f"Virtual screen OFF. Primary restored to {pm.connector} ({pw}x{ph}@100%). Adjusted {moved} window(s).")
 
 
 def cmd_solo(env: dict, args: argparse.Namespace) -> None:
     _, monitors = get_mutter_state(env)
-    vout = resolve_virtual_output(monitors, args.output)
+    vout = resolve_virtual_output(monitors, args.output, args.connector)
+    drm_conn = resolve_drm_connector(vout, args.connector)
     if args.res:
         vw, vh, vr = parse_res(args.res)
     else:
@@ -950,8 +1067,8 @@ def cmd_solo(env: dict, args: argparse.Namespace) -> None:
     else:
         scale = default_scale_for_mode(env, vw)
 
-    if vout == "HDMI-1" and read_drm_status(args.connector) != "connected":
-        set_drm_status(args.connector, "on", dry_run=args.dry_run)
+    if drm_conn and not _is_physical_output(vout) and read_drm_status(drm_conn) != "connected":
+        set_drm_status(drm_conn, "on", dry_run=args.dry_run)
         if not args.dry_run:
             for _ in range(15):
                 _, monitors = get_mutter_state(env)
@@ -975,18 +1092,6 @@ def cmd_solo(env: dict, args: argparse.Namespace) -> None:
     print(f"Virtual screen SOLO: {vout} {vw}x{vh}@{int(round(scale * 100))}% (sole PRIMARY). Adjusted {moved} window(s).")
 
 
-PRESETS = {
-    "1": (1920, 1080, 60),
-    "1080": (1920, 1080, 60),
-    "2": (1920, 990, 60),
-    "990": (1920, 990, 60),
-    "3": (2560, 1486, 60),
-    "1486": (2560, 1486, 60),
-    "4": (2560, 1600, 60),
-    "1600": (2560, 1600, 60),
-}
-
-
 def default_scale_for_mode(env: dict, width: int) -> float:
     # On KDE / XRandR, 2560+ high-DPI presets default to 150% while 1920 presets stay at 100%.
     if not use_mutter_backend(env) and width >= 2560:
@@ -999,15 +1104,14 @@ def cmd_set_mode(env: dict, args: argparse.Namespace, res_spec: str) -> None:
     if not monitors:
         raise RuntimeError("No monitors reported by display backend")
 
-    if res_spec in PRESETS:
-        tw, th, tr = PRESETS[res_spec]
-    else:
-        tw, th, tr = parse_res(res_spec)
+    tw, th, tr = parse_res(res_spec)
 
     # Pick the target monitor: explicit --output, else primary, else first connected.
     target = None
     if args.output:
         target = next((m for m in monitors if m.connector == args.output), None)
+        if not target:
+            raise RuntimeError(f"Output '{args.output}' is not connected (connected: {', '.join(m.connector for m in monitors)})")
     if not target:
         target = next((m for m in monitors if m.primary), None) or monitors[0]
 
@@ -1016,6 +1120,19 @@ def cmd_set_mode(env: dict, args: argparse.Namespace, res_spec: str) -> None:
         if mw == tw and mh == th:
             mode_id = mid
             break
+
+    # Avoid pushing unsupported out-of-spec CVT modes onto a physical monitor when a virtual output is available.
+    if not mode_id and not args.output and _is_physical_output(target.connector):
+        vout = resolve_virtual_output(monitors, None, args.connector)
+        vmon = next((m for m in monitors if m.connector == vout and m.connector != target.connector), None)
+        if vmon:
+            print(f"Note: physical monitor {target.connector} does not natively support {tw}x{th}; targeting virtual display {vmon.connector} instead.")
+            target = vmon
+            for mid, mw, mh, _, _, _ in target.modes:
+                if mw == tw and mh == th:
+                    mode_id = mid
+                    break
+
     if not mode_id:
         mode_id = ensure_virtual_mode(env, target.connector, tw, th, tr, dry_run=args.dry_run)
 
@@ -1057,7 +1174,7 @@ def cmd_set_mode(env: dict, args: argparse.Namespace, res_spec: str) -> None:
 
 def cmd_toggle(env: dict, args: argparse.Namespace) -> None:
     _, monitors = get_mutter_state(env)
-    vout = resolve_virtual_output(monitors, args.output)
+    vout = resolve_virtual_output(monitors, args.output, args.connector)
     vmon = next((m for m in monitors if m.connector == vout), None)
     if vmon and vmon.active:
         cmd_off(env, args)
@@ -1078,11 +1195,11 @@ def main() -> None:
         "res",
         nargs="?",
         default=None,
-        help="Optional resolution override for 'on' (e.g. 2560x1600 or 1920x990)",
+        help="Optional resolution override for 'on'/'solo' (preset 1-4, or WxH such as 2560x1600)",
     )
     parser.add_argument("--backend", choices=["auto", "mutter", "xrandr"], default="auto", help="Display backend (default: auto; Mutter on GNOME, XRandR on KDE/X11)")
-    parser.add_argument("--connector", default=VIRTUAL_DRM_DEFAULT, help=f"DRM sysfs connector (default: {VIRTUAL_DRM_DEFAULT})")
-    parser.add_argument("--output", default=None, help="Virtual output name (auto-detects DP-0 or HDMI-1)")
+    parser.add_argument("--connector", default=None, help="DRM sysfs connector (default: auto-detect forced/virtual output, e.g. card1-HDMI-A-3)")
+    parser.add_argument("--output", default=None, help="Target output name (default: auto-detect virtual output such as HDMI-3)")
     parser.add_argument("--primary", action="store_true", help="On 'on', make virtual screen primary and migrate all windows to it")
     parser.add_argument("--scale", type=float, default=None, help="Override display scale (e.g. 1.0, 1.5, 2.0; on KDE/XRandR defaults to 1.5 for >=2560w and 1.0 for 1920w)")
     parser.add_argument("--solo", action="store_true", help="When switching presets (1-4 / WxH), disable all other active displays instead of preserving them")
