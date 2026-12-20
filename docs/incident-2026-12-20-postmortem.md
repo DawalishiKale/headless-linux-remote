@@ -12,7 +12,8 @@
 
 | 时间（UTC+8） | 事件 | 直接后果 |
 | --- | --- | --- |
-| `12-19 23:35:58` | `rustdesk.service` 按每小时周期重启 `rustdesk --server`，并运行 `check-hwcodec-config` 探测 NVENC 硬编 | 唤醒处于 `P8` 低功耗态的 Quadro RTX 5000 |
+| `12-19 22:35:56` | 用户关闭持续 4 小时的 WebRTC 远程会话（`peer connection state: closed`、`stop video service`） | 仅 **0.8 秒后**（`22:35:57`），`rustdesk --service` 立刻触发积压的 `> 3600s` 定时重启机制，并执行一轮 4 上下文 NVENC/CUDA 硬件探测 |
+| `12-19 23:35:58` | 精准间隔 **60 分钟 + 1 秒**，空载满 3600 秒后 `rustdesk --service` 再次自动杀进程重启 `rustdesk --server` | 强行唤醒刚进入 `P8` 低功耗态的 RTX 5000，并连续创建/销毁 `h264_nvenc`、`hevc_nvenc`、`h264 CUDA`、`hevc CUDA` 4 个硬件上下文 |
 | `12-19 23:36:39` | 内核触发 `NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus` 及 `Xid 154`、`GspRmFree failed` | GPU 脱离 PCIe 总线；显卡风扇失去驱动温控通信并锁死 100% 满转；图形栈与 RustDesk 僵死 |
 | `12-19 23:50 – 12-20 21:09` | `sysstat (sar)` 连续 21 小时记录 CPU 锁死在 `12.68% user + 6.46% system`（约 3 核满载） | `Xorg`、`nvidia-modeset` 与 `rustdesk` 持续死等失联 GPU（`rustdesk.service` 累计空耗 CPU `7h 57m`），远控彻底失联 |
 | `12-20 21:09 – 21:16` | 现场强制断电重启 | 老化耗尽的主板 CR2032 纽扣电池无法维持 CMOS，BIOS 恢复出厂设置（`SATA Operation` 弹回 `RAID On`、主板 RTC 时钟清零） |
@@ -33,9 +34,12 @@ NVRM: GPU0 rpcRmApiFree_GSP: GspRmFree failed: hClient=0xc1d00011; hObject=0x000
 ```
 
 **根因**：
-- Quadro RTX 5000 属于 Turing（TU104）架构，而系统安装了开源内核模块 `nvidia-driver-595-open`（强制依赖 GSP 固件运行）。Turing 显卡在 GSP 模式下对电源状态切换（`P8 ↔ P2`）与 PCIe ASPM 节能较敏感。
-- RustDesk 服务端日志显示其每约 1 小时自动重启一次 `rustdesk --server` 并重新初始化 CUDA/NVENC 探测，反复唤醒 GPU 放大了触发概率；同时此前主机经历过近 20 小时高负载满载（227W / 83°C），热与供电波动进一步提高了掉卡风险。
-- 当图形栈和远程桌面完全依赖独显、且备用带外 FRP SSH 通道同时因远端 `EOF` 不可用时，一次 `Xid 79` 即可导致远程彻底失联。
+- **驱动与架构层**：Quadro RTX 5000 属于 Turing（TU104）架构，而系统安装了开源内核模块 `nvidia-driver-595-open`（强制依赖 GSP 固件运行）。Turing 显卡在 GSP 模式下对电源状态切换（`P8 ↔ P2`）与 PCIe ASPM 节能较敏感。
+- **RustDesk 退出后立即重启 + 每小时自启触发链（`src/platform/linux.rs`）**：
+  - RustDesk Linux 后台服务（`rustdesk --service`）内置了 `last_restart.elapsed().as_secs() > 3600` 的定时清理机制：空载时每 **60 分钟 + 1 秒**自动杀掉并通过 `sudo -u <user>` 重拉 `rustdesk --server`；若某次远程会话持续超过 1 小时，**一旦用户断开/退出远控，0.8 秒内会立刻触发积压的重启**。
+  - 每次重启都会运行 `check-hwcodec-config`，在 GPU 上依次创建并销毁 **`h264_nvenc`、`hevc_nvenc`、`h264 CUDA`、`hevc CUDA`** 4 个硬件编解码上下文。本次正是用户退出会话（`22:35:56`）→ 0.8 秒后重启探测（`22:35:57`）→ 整 1 小时后空载再次唤醒 `P8` 态 GPU 探测（`23:35:58`）→ 41 秒后 GSP 固件挂死触发 `Xid 79`。
+  - 此外，在开源自建 `hbbs`/`hbbr`（无 Pro 版 `:21114` HTTP API）下，客户端仍每 ~2 分钟向 `:21114/api/sysinfo` 与 `/api/heartbeat` 发起 POST 并触发 18 秒超时的 `:21116` TCP Proxy 回退；重启 `sddm` 时还存在 `pkill` 权限不足导致旧会话 `rustdesk` 残留的问题。
+- **叠加与失联放大**：此前主机经历过近 20 小时满载烤卡（227W / 83°C），且备用带外 FRP SSH 通道因远端 `EOF` 不可用，一次 `Xid 79` 即造成远程彻底失联。
 
 **解决与预防**：
 - Turing 架构显卡切换回**闭源专有版驱动**（Ubuntu 下安装 `nvidia-driver-595`，Arch 下使用 `nvidia-dkms` / `nvidia-lts`，避免 `-open` 版本）；
