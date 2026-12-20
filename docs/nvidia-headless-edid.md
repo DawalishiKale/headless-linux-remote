@@ -100,3 +100,15 @@ vscreen status
 - 当 `DP-3` 切到 `2560×1486` 或 `2560×1600` 且 **1080p 实体屏仍插在该接口上** 时，实体屏会因超出物理上限而显示「输入信号超出范围」，远程画面不受影响。
 - 拔掉实体屏后远程画面保持在线；重新插回 1080p 实体屏前（或插回后遇到超范围提示时），按 **`Ctrl+Alt+1`** 或执行 `vscreen 1` 切回 `1920×1080` 即可点亮实体屏。
 - 在 GNOME X11 下切勿同时启用 `x11-randr-fractional-scaling`，该选项会放大 X11 帧缓冲尺寸并导致 RustDesk 画面溢出或模糊；若需要原生 150% 缩放，请参考 [docs/kde-x11-150-scaling.md](kde-x11-150-scaling.md) 迁移至 KDE Plasma（X11）。
+
+## 6. 已知缺陷与应急回滚（必读）
+
+> 完整事故复盘见 [docs/incident-2026-12-20-postmortem.md](incident-2026-12-20-postmortem.md)（关联 Issue #1、#2、#3）。
+
+- **`ConnectedMonitor` 会排他性屏蔽其余全部接口**：NVIDIA 驱动将同一物理 DP++ 口分为偶数（`DFP-0/2/4/6`，原生 DisplayPort）与奇数（`DFP-1/3/5/7`，TMDS/HDMI）通道。写死 `ConnectedMonitor "DFP-3"` 会屏蔽所有原生 DP 通道及未列出的其他端口，更换线材（如从 DP 转 HDMI 换为原生 DP）或接入主板核显口时会导致黑屏。生产环境更推荐直接使用 **硬件 DP 虚拟显示器欺骗器（EDID 插头）**。
+- **实体屏黑屏时的 TTY 紧急回滚**：按 `Ctrl+Alt+F3` 切入字符终端，移走无头配置并重启显示管理器：
+  ```bash
+  sudo mv /etc/X11/xorg.conf.d/20-nvidia-edid.conf /etc/X11/20-nvidia-edid.conf.bak
+  sudo systemctl restart sddm   # GNOME 环境替换为 gdm3
+  ```
+- **Turing 架构独显稳定性提示**：RTX 20 系列 / Quadro RTX x000 建议安装闭源专有版驱动（避免 `-open` 的强制 GSP 固件），并在内核参数配置 `pcie_aspm=off` 与 `NVreg_EnableGpuFirmware=0`，防止无头待机唤醒时触发 `Xid 79` 掉卡。

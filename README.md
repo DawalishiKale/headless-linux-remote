@@ -28,6 +28,7 @@
 │       └── .env.example              # 中继服务器公网地址示例
 └── docs/
     ├── nvidia-headless-edid.md       # NVIDIA ConnectedMonitor + 4 档 CustomEDID 无头完整流程
+    ├── incident-2026-12-20-postmortem.md # 事故复盘：NVIDIA Xid 79 掉卡、CustomEDID 黑屏与 vscreen/SSH 缺陷总结
     ├── kde-x11-150-scaling.md        # KDE Plasma（X11）原生 150% 缩放迁移、快捷键与剪贴板/卸载避坑
     ├── rustdesk-lan-webrtc.md        # 自建 hbbs/hbbr 1.1.16 + rd-lan-policy 实现 LAN/WebRTC 直连与多网卡/Docker 修复
     ├── rustdesk-selfhost.md          # RustDesk 局域网 IP 直连、1:1 视口调优与 Docker 中继模板
@@ -130,6 +131,7 @@ nmcli connection up "<WIFI_CONN>"
 
 - `scripts/vscreen` 与 `scripts/virtual-display.sh` 适用于 Linux X11 会话；纯 Wayland 会话无法使用 `xrandr` 模式切换与 X11 窗口迁移。
 - 使用 NVIDIA `CustomEDID` 输出 `2560×1486` 或 `2560×1600` 时，若该接口仍插着 1080p 实体屏，实体屏会提示信号超出范围；重新插回或使用 1080p 实体屏时执行 `vscreen 1`（或按 `Ctrl+Alt+1`）切回 `1920×1080`。
+- `ConnectedMonitor` 具有排他性，会屏蔽其他未列出接口及原生 DP/TMDS 异构通道，Turing 架构独显在 `nvidia-open`（GSP）下亦存在 `Xid 79` 掉卡隐患；已知缺陷、应急回滚与硬件欺骗器替代方案详见 [docs/incident-2026-12-20-postmortem.md](docs/incident-2026-12-20-postmortem.md) 与 Issues #1–#4。
 - GNOME X11 下启用 `x11-randr-fractional-scaling` 会扩大帧缓冲尺寸，导致 RustDesk 捕获画面溢出或模糊；GNOME 下保持 100% 整数缩放，需 150% 原生缩放请改用 KDE Plasma（X11）（见 [docs/kde-x11-150-scaling.md](docs/kde-x11-150-scaling.md)）。
 - `scripts/headless-ubuntu-setup.sh --gdm-x11` 修改 `/etc/gdm3/custom.conf`（自动保留时间戳备份），需重启 `gdm3` 或系统生效。
 - `scripts/wsl-mirrored-ssh-firewall.ps1` 仅作用于 WSL2 `mirrored` 模式对应的 Hyper-V 防火墙；传统 NAT 模式需另行配置 `netsh interface portproxy`。
